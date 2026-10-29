@@ -29,6 +29,7 @@ require (
 	k8s.io/api v0.38.0-alpha.2
 	k8s.io/apimachinery v0.38.0-alpha.2
 	k8s.io/client-go v0.38.0-alpha.2
+	k8s.io/kubectl v0.38.0-alpha.2
 )
 
 require (
@@ -207,7 +208,6 @@ require (
 	k8s.io/component-base v0.38.0-alpha.2 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20260929181212-2cfbdf149b9a // indirect
-	k8s.io/kubectl v0.38.0-alpha.2 // indirect
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab // indirect
 	sigs.k8s.io/controller-runtime v0.25.2 // indirect
 	sigs.k8s.io/json v0.0.0-20260909141634-11ed52e25bc5 // indirect
