@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	cosiresource "github.com/cosi-project/runtime/pkg/resource"
+	"github.com/cosi-project/runtime/pkg/safe"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -32,8 +34,10 @@ import (
 	k8s "github.com/siderolabs/talos/pkg/cluster/kubernetes"
 	"github.com/siderolabs/talos/pkg/machinery/client"
 	clientconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	"github.com/siderolabs/talos/pkg/machinery/config"
 	"github.com/siderolabs/talos/pkg/machinery/config/encoder"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
+	configresource "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -172,6 +176,8 @@ func (r *talosClusterResource) Schema(ctx context.Context, _ resource.SchemaRequ
 					"`upgrade-k8s` procedure, which sequentially upgrades kube-apiserver, " +
 					"kube-controller-manager, kube-scheduler, kube-proxy, and kubelet on each node " +
 					"with health gating. " +
+					"The image repositories (e.g. a private registry) are read from the active machine config " +
+					"of `node`; only the image tags are changed. " +
 					"Set `ignore_kubernetes_upgrade_drift = true` on `talos_machine` so that image tag " +
 					"changes owned by `upgrade-k8s` are excluded from drift detection and `talos_cluster` " +
 					"fully owns the upgrade sequencing.",
@@ -430,7 +436,7 @@ func (r *talosClusterResource) Update(ctx context.Context, req resource.UpdateRe
 	plan.Endpoint = types.StringValue(endpoint)
 
 	if !plan.KubernetesVersion.Equal(state.KubernetesVersion) {
-		if upgradeErr := talosClusterUpgradeKubernetes(ctxDeadline, endpoint, talosConfig, plan.KubernetesVersion.ValueString()); upgradeErr != nil {
+		if upgradeErr := talosClusterUpgradeKubernetes(ctxDeadline, endpoint, plan.Node.ValueString(), talosConfig, plan.KubernetesVersion.ValueString()); upgradeErr != nil {
 			resp.Diagnostics.AddError("error upgrading Kubernetes", upgradeErr.Error())
 
 			return
@@ -507,7 +513,10 @@ func talosClusterWaitForK8s(ctx context.Context, endpoint string, controlPlaneNo
 }
 
 // talosClusterUpgradeKubernetes runs a rolling Kubernetes upgrade via the talos cluster package.
-func talosClusterUpgradeKubernetes(ctx context.Context, endpoint string, talosConfig *clientconfig.Config, toVersion string) error {
+// The image repositories are taken from the active machine config of node, so
+// repositories overridden there (e.g. a private registry) are kept and only the
+// tag is bumped to toVersion.
+func talosClusterUpgradeKubernetes(ctx context.Context, endpoint, node string, talosConfig *clientconfig.Config, toVersion string) error {
 	c, err := client.New(ctx, client.WithConfig(talosConfig), client.WithEndpoints(endpoint))
 	if err != nil {
 		return err
@@ -529,20 +538,21 @@ func talosClusterUpgradeKubernetes(ctx context.Context, endpoint string, talosCo
 		},
 	}
 
-	opts := k8s.UpgradeOptions{
-		ControlPlaneEndpoint:   endpoint,
-		PrePullImages:          true,
-		UpgradeKubelet:         true,
-		DryRun:                 false,
-		EncoderOpt:             encoder.WithComments(encoder.CommentsDisabled),
-		InventoryPolicy:        ssa.InventoryPolicyAdoptIfNoInventory,
-		ReconcileTimeout:       5 * time.Minute,
-		KubeletImage:           constants.KubeletImage,
-		APIServerImage:         constants.KubernetesAPIServerImage,
-		ControllerManagerImage: constants.KubernetesControllerManagerImage,
-		SchedulerImage:         constants.KubernetesSchedulerImage,
-		ProxyImage:             constants.KubeProxyImage,
+	machineConfig, err := safe.StateGet[*configresource.MachineConfig](
+		client.WithNode(ctx, node),
+		c.COSI,
+		cosiresource.NewMetadata(
+			configresource.NamespaceName,
+			configresource.MachineConfigType,
+			configresource.ActiveID,
+			cosiresource.VersionUndefined,
+		),
+	)
+	if err != nil {
+		return fmt.Errorf("error reading machine config of node %s: %w", node, err)
 	}
+
+	opts := talosClusterUpgradeOptions(endpoint, machineConfig.Config())
 
 	fromVersion, err := k8s.DetectLowestVersion(ctx, &clusterState, opts)
 	if err != nil {
@@ -555,6 +565,47 @@ func talosClusterUpgradeKubernetes(ctx context.Context, endpoint string, talosCo
 	}
 
 	return k8s.Upgrade(ctx, &clusterState, opts)
+}
+
+// talosClusterUpgradeOptions builds upgrade-k8s options with the image
+// repositories of cfg. upgrade-k8s appends ":v<version>" to each repository, so
+// the tag and digest of the configured image are dropped. Components without an
+// image in cfg fall back to the Talos default repositories.
+func talosClusterUpgradeOptions(endpoint string, cfg config.Config) k8s.UpgradeOptions {
+	return k8s.UpgradeOptions{
+		ControlPlaneEndpoint:   endpoint,
+		PrePullImages:          true,
+		UpgradeKubelet:         true,
+		DryRun:                 false,
+		EncoderOpt:             encoder.WithComments(encoder.CommentsDisabled),
+		InventoryPolicy:        ssa.InventoryPolicyAdoptIfNoInventory,
+		ReconcileTimeout:       5 * time.Minute,
+		KubeletImage:           imageRepositoryOr(cfg.K8sKubeletConfig(), constants.KubeletImage),
+		APIServerImage:         imageRepositoryOr(cfg.K8sAPIServerConfig(), constants.KubernetesAPIServerImage),
+		ControllerManagerImage: imageRepositoryOr(cfg.K8sControllerManagerConfig(), constants.KubernetesControllerManagerImage),
+		SchedulerImage:         imageRepositoryOr(cfg.K8sSchedulerConfig(), constants.KubernetesSchedulerImage),
+		ProxyImage:             imageRepositoryOr(cfg.K8sProxyConfig(), constants.KubeProxyImage),
+	}
+}
+
+// imageRepositoryOr returns the repository of component's image, or def when
+// the config has no such component or image.
+func imageRepositoryOr(component interface{ Image() string }, def string) string {
+	if component == nil {
+		return def
+	}
+
+	image := component.Image()
+
+	// A digest pin can't be kept across a version change: drop it, then the tag.
+	image, _, _ = strings.Cut(image, "@")
+	image = stripImageTag(image)
+
+	if image == "" {
+		return def
+	}
+
+	return image
 }
 
 // resolveTalosClusterClientConfig builds the Talos client config from the write-only or
