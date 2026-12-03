@@ -540,7 +540,7 @@ func talosClusterUpgradeKubernetes(ctx context.Context, endpoint, node string, t
 
 	machineConfig, err := safe.StateGet[*configresource.MachineConfig](
 		client.WithNode(ctx, node),
-		c.COSI,
+		c.State(),
 		cosiresource.NewMetadata(
 			configresource.NamespaceName,
 			configresource.MachineConfigType,

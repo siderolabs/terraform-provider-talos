@@ -564,7 +564,7 @@ ephemeral "talos_machine_configuration" "this" {
   machine_type       = "controlplane"
   machine_secrets    = ephemeral.talos_machine_secrets.this.machine_secrets
   talos_version      = "%[3]s"
-  kubernetes_version = "1.32.2"
+  kubernetes_version = "v1.35.3"
 
   config_patches = [
     yamlencode({

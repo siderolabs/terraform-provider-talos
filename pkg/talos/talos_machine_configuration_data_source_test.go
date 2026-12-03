@@ -522,8 +522,8 @@ func validateComponentsTalosMachineConfig(machineType machine.Type, wantKubernet
 	}
 
 	// workers never run etcd
-	if got, want := raw.ClusterConfig.EtcdConfig != nil, wantEtcd && machineType == machine.TypeControlPlane; got != want {
-		return fmt.Errorf("cluster.etcd present: %t, want %t", got, want)
+	if got, want := provider.EtcdCAConfig() != nil, wantEtcd && machineType == machine.TypeControlPlane; got != want {
+		return fmt.Errorf("etcd CA config present: %t, want %t", got, want)
 	}
 
 	// the Talos worker generator sets the bootstrap token unconditionally

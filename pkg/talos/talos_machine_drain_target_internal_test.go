@@ -22,11 +22,13 @@ import (
 )
 
 // nodenameClient returns a client backed by an in-memory COSI state that holds a node name.
+// A fake is injected through the exported fields of client.Client: State() and the *Service()
+// accessors read them, and there is no constructor for a client without a connection.
 // An empty nodename leaves the resource out. skipRegistration sets skipNodeRegistration.
 func nodenameClient(t *testing.T, nodename string, skipRegistration bool) *client.Client {
 	t.Helper()
 
-	st := state.WrapCore(inmem.NewState(k8sres.NamespaceName))
+	st := state.WrapCore(inmem.NewState())
 
 	if nodename != "" {
 		nn := k8sres.NewNodename(k8sres.NamespaceName, k8sres.NodenameID)
@@ -35,7 +37,7 @@ func nodenameClient(t *testing.T, nodename string, skipRegistration bool) *clien
 		require.NoError(t, st.Create(t.Context(), nn))
 	}
 
-	return &client.Client{COSI: st}
+	return &client.Client{COSI: st} //nolint:staticcheck // injects a fake
 }
 
 // TestDrainNodeName covers the Talos-side lookup of the Kubernetes node name. A node whose
@@ -211,7 +213,7 @@ func TestKubeletJoined(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			joined, err := talosMachineKubeletJoined(t.Context(), &client.Client{MachineClient: tc.client})
+			joined, err := talosMachineKubeletJoined(t.Context(), &client.Client{MachineClient: tc.client}) //nolint:staticcheck // injects a fake
 			if tc.wantErr {
 				require.Error(t, err)
 

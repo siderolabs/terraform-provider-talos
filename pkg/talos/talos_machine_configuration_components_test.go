@@ -135,7 +135,7 @@ func assertGeneratedComponents(t *testing.T, machineType machine.Type, wantKuber
 	// workers never run etcd
 	wantEtcd = wantEtcd && machineType == machine.TypeControlPlane
 
-	assert.Equal(t, wantEtcd, raw.ClusterConfig.EtcdConfig != nil, "cluster.etcd")
+	assert.Equal(t, wantEtcd, provider.EtcdCAConfig() != nil, "etcd CA config")
 	assert.Equal(t, wantEtcd, strings.Contains(mc, base64.StdEncoding.EncodeToString(secretsBundle.Certs.Etcd.Crt)), "etcd CA")
 }
 

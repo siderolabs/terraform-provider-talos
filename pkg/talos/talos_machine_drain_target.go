@@ -106,7 +106,7 @@ func createDrainDecision(joined bool, joinedErr error) (skipDrain, nodeMustExist
 // itself skips the drain for it, so it reports noNode. Every other failure to resolve the
 // name, including an empty one, is an error.
 func talosMachineDrainNodeName(ctx context.Context, c *client.Client) (name string, noNode bool, err error) {
-	nodename, err := safe.StateGetByID[*k8sres.Nodename](ctx, c.COSI, k8sres.NodenameID)
+	nodename, err := safe.StateGetByID[*k8sres.Nodename](ctx, c.State(), k8sres.NodenameID)
 	if err != nil {
 		return "", false, fmt.Errorf("resolving k8s node name: %w", err)
 	}

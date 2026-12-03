@@ -94,7 +94,7 @@ func TestTalosMachineRebootBeforeBootstrap(t *testing.T) {
 	}
 	booting := bootTestClient(t, runtimeres.MachineStageBooting, false, false)
 	ready := bootTestClient(t, runtimeres.MachineStageBooting, true, true)
-	booting.MachineClient, ready.MachineClient = machine, machine
+	booting.MachineClient, ready.MachineClient = machine, machine //nolint:staticcheck // injects a fake
 	op := func(ctx context.Context, _, _ string, _ *clientconfig.Config, fn func(context.Context, *client.Client) error) error {
 		c := booting
 		if reads < 3 || reads >= 5 {
@@ -127,7 +127,7 @@ func TestTalosMachineRebootBeforeBootstrapRejectsErrors(t *testing.T) {
 			t.Parallel()
 
 			reads, reboots := 0, 0
-			c := &client.Client{MachineClient: rebootTestMachine{
+			c := &client.Client{MachineClient: rebootTestMachine{ //nolint:staticcheck // injects a fake
 				read: func() (string, error) {
 					reads++
 
@@ -167,8 +167,8 @@ func TestTalosMachineRebootBeforeBootstrapRestrictedRole(t *testing.T) {
 
 			reads, reboots, versionCalls := 0, 0, 0
 			c := bootTestClient(t, runtimeres.MachineStageBooting, true, true)
-			c.COSI = bootTestDeniedState{State: c.COSI, err: status.Error(codes.PermissionDenied, "restricted role")}
-			c.MachineClient = rebootTestMachine{
+			c.COSI = bootTestDeniedState{State: c.State(), err: status.Error(codes.PermissionDenied, "restricted role")} //nolint:staticcheck // injects a fake
+			c.MachineClient = rebootTestMachine{                                                                         //nolint:staticcheck // injects a fake
 				MachineServiceClient: bootVersionClient{calls: &versionCalls},
 				read: func() (string, error) {
 					reads++

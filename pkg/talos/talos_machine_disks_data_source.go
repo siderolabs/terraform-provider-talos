@@ -174,7 +174,7 @@ func (d *talosMachineDisksDataSource) Read(ctx context.Context, req datasource.R
 
 	if err := retry.RetryContext(ctxDeadline, readTimeout, func() *retry.RetryError {
 		if err := talosClientOp(ctx, state.Endpoint.ValueString(), state.Node.ValueString(), talosConfig, func(nodeCtx context.Context, c *client.Client) error {
-			disks, err := blockhelpers.MatchDisks(nodeCtx, c.COSI, &exp)
+			disks, err := blockhelpers.MatchDisks(nodeCtx, c.State(), &exp)
 			if err != nil {
 				return err
 			}
