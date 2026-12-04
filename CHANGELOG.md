@@ -1,3 +1,112 @@
+## [terraform-provider-talos 0.13.0-beta.1](https://github.com/siderolabs/terraform-provider-talos/releases/tag/v0.13.0-beta.1) (2026-12-04)
+
+Welcome to the v0.13.0-beta.1 release of terraform-provider-talos!  
+*This is a pre-release of terraform-provider-talos*
+
+
+
+Please try out the release binaries and report any issues at
+https://github.com/siderolabs/terraform-provider-talos/issues.
+
+### New options
+
+`talos_machine_configuration` has a new `components` option to generate a configuration without Kubernetes, or without Kubernetes and etcd.
+
+`talos_cluster_health` has a new `k8s_endpoint` option to override the Kubernetes API endpoint used for the Kubernetes checks.
+
+`talos_cluster` has new optional `machine_secrets` and `machine_secrets_wo` arguments, and the `kubernetes_ca_certificate`, `talos_ca_certificate`, `etcd_ca_certificate` and `kubernetes_aggregator_ca_certificate` attributes: the CA certificates of the cluster, known at plan time. See the resource guide.
+
+
+### Talos 1.15
+
+This release is built on Talos v1.15.0-beta.1 and needs Go 1.27 to build.
+
+Talos 1.15 supports Kubernetes 1.33 to 1.38, and a 1.15 node rejects a config with an older Kubernetes version. When `kubernetes_version` is omitted in `talos_machine_configuration`, the default is now 1.38.0-beta.0.
+
+Talos now only removes the cordons it set itself, and marks them with `talos.dev/client-cordoned`. A node that was already cordoned when `talos_machine` upgrades it, including one left cordoned by an earlier version of this provider, is drained and upgraded but stays cordoned: run `kubectl uncordon <node>`.
+
+`talos_machine_disks` has new `device_mapper_kind`, `device_mapper_name` and `device_mapper_uuid` attributes.
+
+
+### talos_cluster
+
+When `talos_cluster` runs `upgrade-k8s`, it now keeps the image repositories of the Kubernetes components, for example a private registry set through config patches. They are read from the machine config of `node`, and only the tags change.
+
+
+### talos_machine
+
+`talos_machine` can now be imported, and has a new `drain_timeout` attribute that caps how long pod eviction may take during an upgrade.
+
+`drain_on_upgrade` copes better with a create that runs before the cluster is ready: a node that has not joined the cluster yet is not drained, a node that is not Ready is drained but not waited for before it is uncordoned, and a node whose machine config sets `skipNodeRegistration` is never drained. A failed drain now uncordons the node again, and a node that does not come back Ready after an upgrade stays cordoned, with an error that says how to uncordon it. See the resource guide.
+
+When only the image tag changes, `talos_machine` first checks the running version and no longer upgrades or reboots a node that already runs it. This matters when the state is stale, for example with write-only credentials after a `talosctl upgrade`.
+
+
+### Component Updates
+
+Talos sdk: v1.15.0-beta.1
+
+
+### Contributors
+
+* Mickaël Canévet
+* Bart van der Schans
+* Fritz Schaal
+* Igor Sidorov
+* RoFz
+
+### Changes
+<details><summary>17 commits</summary>
+<p>
+
+* [`591e83a`](https://github.com/siderolabs/terraform-provider-talos/commit/591e83a7f6bcbc180079fea6e5babb0861b63c56) chore(deps): bump siderolabs deps to Talos v1.15.0-beta.1
+* [`e4f2b41`](https://github.com/siderolabs/terraform-provider-talos/commit/e4f2b41ec6a0136de2c98893e14149e7fa43bbae) feat(talos_cluster): keep Kubernetes image repositories on upgrade-k8s
+* [`38e1301`](https://github.com/siderolabs/terraform-provider-talos/commit/38e1301af20d6648e1b441406e8bf517f6842f1d) release(v0.13.0-alpha.3): prepare release
+* [`b8f471a`](https://github.com/siderolabs/terraform-provider-talos/commit/b8f471ac8b78d921c651c04d524e41f6d6f7a2c2) feat(talos_cluster): expose the CA certificates of the cluster
+* [`b1f999e`](https://github.com/siderolabs/terraform-provider-talos/commit/b1f999e9b6833b0ea24dc3d2a33841a9e9fab277) release(v0.13.0-alpha.2): prepare release
+* [`5200e9f`](https://github.com/siderolabs/terraform-provider-talos/commit/5200e9f52bbd076ae948013044339babfa227ef0) fix(talos_machine): don't upgrade a node that already runs the new image tag
+* [`469bb02`](https://github.com/siderolabs/terraform-provider-talos/commit/469bb02c68b49cd2c5afc73c3702bb796ff39503) feat: add k8s-endpoint to data_source talos_cluster_health
+* [`6d5966d`](https://github.com/siderolabs/terraform-provider-talos/commit/6d5966dc51a1dd7c2f0366f82786cfda010a1501) feat(talos_machine_configuration): add components to disable k8s/etcd
+* [`8eea0df`](https://github.com/siderolabs/terraform-provider-talos/commit/8eea0df1d766c8c4bbda5eb272666064d6b7cf02) release(v0.13.0-alpha.1): prepare release
+* [`d714bf7`](https://github.com/siderolabs/terraform-provider-talos/commit/d714bf7a4cfffeb7a5a668885e9136d6bed12dd3) fix(talos_machine): uncordon the node when the drain fails
+* [`57f67bc`](https://github.com/siderolabs/terraform-provider-talos/commit/57f67bcd54935e8264a32b96ff37aefb57c67262) fix(talos_machine): skip the drain on a node that hasn't joined the cluster
+* [`de2166d`](https://github.com/siderolabs/terraform-provider-talos/commit/de2166da35d59d61c9a5963f9054a8738750998d) fix(talos_machine): don't wait for a not-Ready node on create
+* [`d0d4997`](https://github.com/siderolabs/terraform-provider-talos/commit/d0d4997ec0c070ad4cd84023f7801585869617cf) chore: bump klauspost/compress to 1.20.2
+* [`77d43fb`](https://github.com/siderolabs/terraform-provider-talos/commit/77d43fb0d45b92ee9c7fd7650948181908e35554) feat(talos_machine): add import support for existing nodes
+* [`0a16578`](https://github.com/siderolabs/terraform-provider-talos/commit/0a165787abccb03f3bd6d937ac81a655dc736525) feat(talos_machine): add drain_timeout to configure eviction cap
+* [`5073c3b`](https://github.com/siderolabs/terraform-provider-talos/commit/5073c3bc10045f9a57d1c92648a418dde6037a43) fix(talos_machine_configuration): preserve empty search domains in ResolverConfig patch
+* [`9339349`](https://github.com/siderolabs/terraform-provider-talos/commit/9339349161058eaa0b711766c113826cc7fa1f4c) chore: bump go to 1.26.10 and fix hardcoded talos version in test
+</p>
+</details>
+
+### Changes since v0.13.0-alpha.3
+<details><summary>2 commits</summary>
+<p>
+
+* [`591e83a`](https://github.com/siderolabs/terraform-provider-talos/commit/591e83a7f6bcbc180079fea6e5babb0861b63c56) chore(deps): bump siderolabs deps to Talos v1.15.0-beta.1
+* [`e4f2b41`](https://github.com/siderolabs/terraform-provider-talos/commit/e4f2b41ec6a0136de2c98893e14149e7fa43bbae) feat(talos_cluster): keep Kubernetes image repositories on upgrade-k8s
+</p>
+</details>
+
+### Dependency Changes
+
+* **github.com/cosi-project/runtime**            v1.16.3 -> v1.17.1
+* **github.com/siderolabs/crypto**               v0.6.5 -> v0.6.6
+* **github.com/siderolabs/gen**                  v0.8.7 -> v0.8.8
+* **github.com/siderolabs/go-kubernetes**        v0.2.41 -> v0.2.46
+* **github.com/siderolabs/image-factory**        v1.6.0 -> v1.8.0
+* **github.com/siderolabs/talos**                v1.14.0 -> v1.15.0-beta.1
+* **github.com/siderolabs/talos/pkg/machinery**  v1.14.0 -> v1.15.0-beta.1
+* **go.yaml.in/yaml/v4**                         643e93b9c9be -> v4.0.0
+* **golang.org/x/crypto**                        v0.55.0 -> v0.59.0
+* **golang.org/x/mod**                           v0.40.0 -> v0.43.0
+* **google.golang.org/protobuf**                 v1.36.12 **_new_**
+* **k8s.io/api**                                 v0.38.0-alpha.2 **_new_**
+* **k8s.io/apimachinery**                        v0.38.0-alpha.2 **_new_**
+* **k8s.io/client-go**                           v0.37.0 -> v0.38.0-alpha.2
+
+Previous release can be found at [v0.12.0](https://github.com/siderolabs/terraform-provider-talos/releases/tag/v0.12.0)
+
 ## [terraform-provider-talos 0.13.0-alpha.3](https://github.com/siderolabs/terraform-provider-talos/releases/tag/v0.13.0-alpha.3) (2026-11-24)
 
 Welcome to the v0.13.0-alpha.3 release of terraform-provider-talos!  

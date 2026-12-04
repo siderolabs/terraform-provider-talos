@@ -13,7 +13,25 @@ pre_release = true
     [notes.updates]
         title = "Component Updates"
         description = """\
-Talos sdk: v1.14.1
+Talos sdk: v1.15.0-beta.1
+"""
+
+    [notes.talos_1_15]
+        title = "Talos 1.15"
+        description = """\
+This release is built on Talos v1.15.0-beta.1 and needs Go 1.27 to build.
+
+Talos 1.15 supports Kubernetes 1.33 to 1.38, and a 1.15 node rejects a config with an older Kubernetes version. When `kubernetes_version` is omitted in `talos_machine_configuration`, the default is now 1.38.0-beta.0.
+
+Talos now only removes the cordons it set itself, and marks them with `talos.dev/client-cordoned`. A node that was already cordoned when `talos_machine` upgrades it, including one left cordoned by an earlier version of this provider, is drained and upgraded but stays cordoned: run `kubectl uncordon <node>`.
+
+`talos_machine_disks` has new `device_mapper_kind`, `device_mapper_name` and `device_mapper_uuid` attributes.
+"""
+
+    [notes.talos_cluster]
+        title = "talos_cluster"
+        description = """\
+When `talos_cluster` runs `upgrade-k8s`, it now keeps the image repositories of the Kubernetes components, for example a private registry set through config patches. They are read from the machine config of `node`, and only the tags change.
 """
 
     [notes.talos_machine]
