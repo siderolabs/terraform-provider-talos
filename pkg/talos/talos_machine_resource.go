@@ -757,12 +757,14 @@ func (r *talosMachineResource) Update(ctx context.Context, req resource.UpdateRe
 		plan.Image = state.Image
 	}
 
-	// Post-import state has a null image (identity-only ImportState). Use
-	// UpgradeIfNeeded only then so an already matching version and Factory
-	// schematic do not trigger pull/install/drain/reboot. Every other image
-	// change continues to use an unconditional upgrade.
+	// After an import (null prior image) or when only the image tag changed,
+	// UpgradeIfNeeded checks the node first, so a node that already runs the
+	// planned version and Factory schematic is not pulled, installed, drained
+	// or rebooted. Every other image change upgrades unconditionally.
+	// postImportAdopt is separate: it only selects the config baseline hash.
 	imageChanged := talosMachineImageManaged(plan.Image) && !plan.Image.Equal(state.Image)
 	postImportAdopt := state.Image.IsNull()
+	verifyFirst := talosMachineVerifyBeforeUpgrade(state.Image, plan.Image)
 
 	if imageChanged {
 		if err := talosMachineUpgradeOnUpdate(
@@ -771,7 +773,7 @@ func (r *talosMachineResource) Update(ctx context.Context, req resource.UpdateRe
 			plan.Node.ValueString(),
 			talosConfig,
 			&plan,
-			postImportAdopt,
+			verifyFirst,
 		); err != nil {
 			resp.Diagnostics.AddError("error upgrading Talos", err.Error())
 
@@ -1008,7 +1010,7 @@ func talosMachineCheckBootReadyOrVersion(ctx context.Context, c *client.Client) 
 }
 
 func talosMachineCheckBootReady(ctx context.Context, c *client.Client) error {
-	machine, err := safe.StateGet[*runtimeres.MachineStatus](ctx, c.COSI, runtimeres.NewMachineStatus().Metadata())
+	machine, err := safe.StateGet[*runtimeres.MachineStatus](ctx, c.State(), runtimeres.NewMachineStatus().Metadata())
 	if err != nil {
 		return fmt.Errorf("reading machine boot status: %w", err)
 	}
@@ -1019,7 +1021,7 @@ func talosMachineCheckBootReady(ctx context.Context, c *client.Client) error {
 
 	// Talos 1.14 keeps this status at waiting-for-reboot until the first
 	// install's reboot has actually happened. Older Talos has no such resource.
-	install, err := safe.StateGet[*runtimeres.UnattendedInstallStatus](ctx, c.COSI, runtimeres.NewUnattendedInstallStatus().Metadata())
+	install, err := safe.StateGet[*runtimeres.UnattendedInstallStatus](ctx, c.State(), runtimeres.NewUnattendedInstallStatus().Metadata())
 	// Older COSI servers reject unknown types with this specific PermissionDenied
 	// response. Do not suppress actual authorization failures on supported types.
 	unsupported := status.Code(err) == codes.PermissionDenied &&
@@ -1032,7 +1034,7 @@ func talosMachineCheckBootReady(ctx context.Context, c *client.Client) error {
 		return fmt.Errorf("waiting for unattended install: phase is %s", install.TypedSpec().Phase)
 	}
 
-	cri, err := safe.StateGet[*serviceres.Service](ctx, c.COSI, serviceres.NewService("cri").Metadata())
+	cri, err := safe.StateGet[*serviceres.Service](ctx, c.State(), serviceres.NewService("cri").Metadata())
 	if err != nil {
 		return fmt.Errorf("reading CRI service status: %w", err)
 	}
@@ -1181,6 +1183,8 @@ func talosMachineUpgradeIfNeeded(ctx context.Context, endpoint, node string, tal
 
 	requestedSchematic, isImageFactoryImage := talosMachineImageFactorySchematic(state.Image.ValueString())
 	if !isImageFactoryImage {
+		tflog.Info(ctx, "node already runs the planned Talos version, skipping the upgrade", map[string]any{"node": node, "image": state.Image.ValueString()})
+
 		return nil
 	}
 
@@ -1190,6 +1194,8 @@ func talosMachineUpgradeIfNeeded(ctx context.Context, endpoint, node string, tal
 	}
 
 	if runningSchematic == requestedSchematic {
+		tflog.Info(ctx, "node already runs the planned Talos version and schematic, skipping the upgrade", map[string]any{"node": node, "image": state.Image.ValueString()})
+
 		return nil
 	}
 
@@ -1237,7 +1243,7 @@ func talosMachineRunningSchematic(ctx context.Context, endpoint, node string, ta
 	var schematicID string
 
 	err := talosClientOp(ctx, endpoint, node, talosConfig, func(nodeCtx context.Context, c *client.Client) error {
-		items, err := safe.StateListAll[*runtimeres.ExtensionStatus](nodeCtx, c.COSI)
+		items, err := safe.StateListAll[*runtimeres.ExtensionStatus](nodeCtx, c.State())
 		if err != nil {
 			return err
 		}
@@ -1259,17 +1265,52 @@ func talosMachineRunningSchematic(ctx context.Context, endpoint, node string, ta
 	return schematicID, nil
 }
 
-// talosMachineUpgradeOnUpdate chooses UpgradeIfNeeded only for post-import adopt
-// (null prior image). All other Update image changes use unconditional Upgrade
-// so same-tag schematic changes are not skipped.
+// talosMachineVerifyBeforeUpgrade reports whether Update must first check that the
+// node does not already run the planned image before upgrading it.
+//
+// Read cannot refresh the image from the node with write-only credentials or when
+// the node is unreachable, so state can lag behind a `talosctl upgrade` done outside
+// Terraform. Bumping the manifest to the version the node already runs then shows as
+// an image change, and an unconditional upgrade would reboot the node for nothing.
+//
+// Verification is limited to the cases where it is reliable:
+//   - a null prior image (post-import adopt), and
+//   - a change of the tag alone. The running version is compared with the planned
+//     tag, and for Factory images the active schematic too.
+//
+// Any other change (a different schematic, registry or repository, or a digest) still
+// upgrades unconditionally: the running-schematic check cannot see, for example, a
+// switch from a Factory image to a vanilla installer with the same tag.
+func talosMachineVerifyBeforeUpgrade(stateImage, planImage types.String) bool {
+	if stateImage.IsNull() {
+		return true
+	}
+
+	state, plan := stateImage.ValueString(), planImage.ValueString()
+
+	if isDigestPinnedImage(state) || isDigestPinnedImage(plan) {
+		return false
+	}
+
+	stateRepository, planRepository := stripImageTag(state), stripImageTag(plan)
+
+	// Both references must carry a tag, otherwise there is nothing to compare.
+	hasTags := stateRepository != state && planRepository != plan
+
+	return hasTags && stateRepository == planRepository
+}
+
+// talosMachineUpgradeOnUpdate chooses UpgradeIfNeeded when verifyFirst is set
+// (see talosMachineVerifyBeforeUpgrade); every other image change uses an
+// unconditional Upgrade so same-tag schematic changes are not skipped.
 func talosMachineUpgradeOnUpdate(
 	ctx context.Context,
 	endpoint, node string,
 	talosConfig *clientconfig.Config,
 	plan *talosMachineResourceModel,
-	postImportAdopt bool,
+	verifyFirst bool,
 ) error {
-	if postImportAdopt {
+	if verifyFirst {
 		return talosMachineUpgradeIfNeeded(ctx, endpoint, node, talosConfig, plan, upgradeFromUpdate)
 	}
 
@@ -1309,7 +1350,7 @@ func talosMachineRunningVersion(ctx context.Context, endpoint, node string, talo
 
 func talosMachinePullImage(ctx context.Context, endpoint, node string, talosConfig *clientconfig.Config, imageRef string, containerdInst *commonapi.ContainerdInstance) error {
 	return talosClientOp(ctx, endpoint, node, talosConfig, func(nodeCtx context.Context, c *client.Client) error {
-		stream, err := c.ImageClient.Pull(nodeCtx, &machineapi.ImageServicePullRequest{
+		stream, err := c.ImageService().Pull(nodeCtx, &machineapi.ImageServicePullRequest{
 			Containerd: containerdInst,
 			ImageRef:   imageRef,
 		})
@@ -1334,7 +1375,7 @@ func talosMachinePullImage(ctx context.Context, endpoint, node string, talosConf
 
 func talosMachineInstallImage(ctx context.Context, endpoint, node string, talosConfig *clientconfig.Config, imageRef string, containerdInst *commonapi.ContainerdInstance) error {
 	return talosClientOp(ctx, endpoint, node, talosConfig, func(nodeCtx context.Context, c *client.Client) error {
-		stream, err := c.LifecycleClient.Upgrade(nodeCtx, &machineapi.LifecycleServiceUpgradeRequest{
+		stream, err := c.LifecycleService().Upgrade(nodeCtx, &machineapi.LifecycleServiceUpgradeRequest{
 			Containerd: containerdInst,
 			Source: &machineapi.InstallArtifactsSource{
 				ImageName: imageRef,
@@ -2006,7 +2047,7 @@ func talosMachineLiveConfigHash(
 	if err := talosClientOp(ctx, endpoint, node, talosConfig, func(nodeCtx context.Context, c *client.Client) error {
 		cfg, err := safe.StateGet[*configresource.MachineConfig](
 			nodeCtx,
-			c.COSI,
+			c.State(),
 			cosiresource.NewMetadata(
 				configresource.NamespaceName,
 				configresource.MachineConfigType,

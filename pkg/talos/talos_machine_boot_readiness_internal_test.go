@@ -47,7 +47,7 @@ func (c bootVersionClient) Version(context.Context, *emptypb.Empty, ...grpc.Call
 func bootTestClient(t *testing.T, stage runtimeres.MachineStage, running, healthy bool) *client.Client {
 	t.Helper()
 
-	st := state.WrapCore(inmem.NewState(runtimeres.NamespaceName))
+	st := state.WrapCore(inmem.NewState())
 	machine := runtimeres.NewMachineStatus()
 	machine.TypedSpec().Stage = stage
 	// Kubernetes is not bootstrapped yet: overall Ready deliberately remains false.
@@ -58,7 +58,7 @@ func bootTestClient(t *testing.T, stage runtimeres.MachineStage, running, health
 	cri.TypedSpec().Healthy = healthy
 	require.NoError(t, st.Create(t.Context(), cri))
 
-	return &client.Client{COSI: st, MachineClient: bootVersionClient{}}
+	return &client.Client{COSI: st, MachineClient: bootVersionClient{}} //nolint:staticcheck // injects a fake
 }
 
 func TestTalosMachineBootReadiness(t *testing.T) {
@@ -134,7 +134,7 @@ func TestTalosMachineBootReadinessWaitsForUnattendedInstall(t *testing.T) {
 			c := bootTestClient(t, runtimeres.MachineStageBooting, true, true)
 			install := runtimeres.NewUnattendedInstallStatus()
 			install.TypedSpec().Phase = phase
-			require.NoError(t, c.COSI.Create(t.Context(), install))
+			require.NoError(t, c.State().Create(t.Context(), install))
 
 			err := talos.TalosMachineCheckBootReady(t.Context(), c)
 			if phase == runtimeres.UnattendedInstallPhaseInstalled {
@@ -194,7 +194,7 @@ func TestTalosMachineBootReadinessOlderTalos(t *testing.T) {
 			t.Parallel()
 
 			c := bootTestClient(t, runtimeres.MachineStageBooting, true, true)
-			c.COSI = bootTestUnsupportedState{State: c.COSI, err: tt.err}
+			c.COSI = bootTestUnsupportedState{State: c.State(), err: tt.err} //nolint:staticcheck // injects a fake
 
 			err := talos.TalosMachineCheckBootReady(t.Context(), c)
 			if tt.ready {
@@ -231,8 +231,8 @@ func TestTalosMachineBootWaitFallsBackForRestrictedRole(t *testing.T) {
 	defer cancel()
 
 	c := bootTestClient(t, runtimeres.MachineStageBooting, true, true)
-	c.COSI = bootTestDeniedState{
-		State: c.COSI,
+	c.COSI = bootTestDeniedState{ //nolint:staticcheck // injects a fake
+		State: c.State(),
 		err:   status.Error(codes.PermissionDenied, "role cannot read runtime resources"),
 	}
 	calls := 0
@@ -255,11 +255,11 @@ func TestTalosMachineBootWaitDoesNotHideInvalidCredentials(t *testing.T) {
 	versionCalls := 0
 	versionErr := status.Error(codes.Unauthenticated, "client credentials are invalid")
 	c := bootTestClient(t, runtimeres.MachineStageBooting, true, true)
-	c.COSI = bootTestDeniedState{
-		State: c.COSI,
+	c.COSI = bootTestDeniedState{ //nolint:staticcheck // injects a fake
+		State: c.State(),
 		err:   status.Error(codes.PermissionDenied, "role cannot read runtime resources"),
 	}
-	c.MachineClient = bootVersionClient{calls: &versionCalls, err: versionErr}
+	c.MachineClient = bootVersionClient{calls: &versionCalls, err: versionErr} //nolint:staticcheck // injects a fake
 	op := func(ctx context.Context, _ string, _ string, _ *clientconfig.Config, fn func(context.Context, *client.Client) error) error {
 		return fn(ctx, c)
 	}

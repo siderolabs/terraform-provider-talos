@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	cosiresource "github.com/cosi-project/runtime/pkg/resource"
+	"github.com/cosi-project/runtime/pkg/safe"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -32,8 +34,10 @@ import (
 	k8s "github.com/siderolabs/talos/pkg/cluster/kubernetes"
 	"github.com/siderolabs/talos/pkg/machinery/client"
 	clientconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	"github.com/siderolabs/talos/pkg/machinery/config"
 	"github.com/siderolabs/talos/pkg/machinery/config/encoder"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
+	configresource "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -55,6 +59,14 @@ type talosClusterResourceModel struct {
 	KubernetesVersion     types.String          `tfsdk:"kubernetes_version"`
 	Node                  types.String          `tfsdk:"node"`
 	Timeouts              timeouts.Value        `tfsdk:"timeouts"`
+
+	MachineSecrets          basetypes.ObjectValue `tfsdk:"machine_secrets"`
+	MachineSecretsWO        basetypes.ObjectValue `tfsdk:"machine_secrets_wo"`
+	KubernetesCACertificate types.String          `tfsdk:"kubernetes_ca_certificate"`
+	TalosCACertificate      types.String          `tfsdk:"talos_ca_certificate"`
+	EtcdCACertificate       types.String          `tfsdk:"etcd_ca_certificate"`
+
+	KubernetesAggregatorCACertificate types.String `tfsdk:"kubernetes_aggregator_ca_certificate"`
 }
 
 // NewTalosClusterResource implements the resource.Resource interface.
@@ -149,6 +161,14 @@ func (r *talosClusterResource) Schema(ctx context.Context, _ resource.SchemaRequ
 					},
 				},
 			},
+			clusterMachineSecretsAttribute: clusterMachineSecretsSchemaAttribute(false,
+				"Optional machine secrets bundle of the cluster, used only to compute the public CA certificates "+
+					"exposed by this resource (`kubernetes_ca_certificate` and the other `*_ca_certificate` attributes). The whole bundle is stored in the state: its "+
+					"keys and tokens are marked sensitive but are still in the state file. Use `machine_secrets_wo` to keep "+
+					"it out of the state. Any change to the bundle is shown as an in-place update. Only one of "+
+					"`machine_secrets` and `machine_secrets_wo` can be set."),
+			clusterMachineSecretsWOAttribute: clusterMachineSecretsSchemaAttribute(true,
+				"Write-only variant of `machine_secrets` for use with ephemeral resources. Requires Terraform 1.11+."),
 			"kubernetes_version": schema.StringAttribute{
 				Required: true,
 				Description: "Desired Kubernetes version (e.g. `v1.32.0`). " +
@@ -156,6 +176,8 @@ func (r *talosClusterResource) Schema(ctx context.Context, _ resource.SchemaRequ
 					"`upgrade-k8s` procedure, which sequentially upgrades kube-apiserver, " +
 					"kube-controller-manager, kube-scheduler, kube-proxy, and kubelet on each node " +
 					"with health gating. " +
+					"The image repositories (e.g. a private registry) are read from the active machine config " +
+					"of `node`; only the image tags are changed. " +
 					"Set `ignore_kubernetes_upgrade_drift = true` on `talos_machine` so that image tag " +
 					"changes owned by `upgrade-k8s` are excluded from drift detection and `talos_cluster` " +
 					"fully owns the upgrade sequencing.",
@@ -165,6 +187,10 @@ func (r *talosClusterResource) Schema(ctx context.Context, _ resource.SchemaRequ
 				Update: true,
 			}),
 		},
+	}
+
+	for _, ca := range clusterCACertificates {
+		resp.Schema.Attributes[ca.attribute] = clusterCACertificateAttribute(ca)
 	}
 }
 
@@ -193,6 +219,8 @@ func (r *talosClusterResource) ValidateConfig(ctx context.Context, req resource.
 			"Only one of client_configuration or client_configuration_wo can be set, not both.",
 		)
 	}
+
+	resp.Diagnostics.Append(validateClusterMachineSecrets(ctx, &cfg, req.Config)...)
 
 	if !cfg.ControlPlaneNodes.IsNull() && !cfg.Node.IsNull() && !cfg.Node.IsUnknown() {
 		var nodes []string
@@ -238,6 +266,29 @@ func (r *talosClusterResource) ModifyPlan(ctx context.Context, req resource.Modi
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("control_plane_nodes"),
 			types.ListValueMust(types.StringType, []attr.Value{plan.Node}))...)
 	}
+
+	// The CA certificates come from the machine secrets input in the config
+	// (write-only values are only available there), so they are known at plan
+	// time. Without an input they stay null, whatever else changes in this plan.
+	input, diags := clusterMachineSecretsInput(ctx, req.Config)
+
+	resp.Diagnostics.Append(diags...)
+
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	for _, ca := range clusterCACertificates {
+		cert, certDiags := clusterCACertificateFromInput(ctx, req.Config, input, ca)
+
+		resp.Diagnostics.Append(certDiags...)
+
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(ca.attribute), cert)...)
+	}
 }
 
 func (r *talosClusterResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -252,6 +303,15 @@ func (r *talosClusterResource) Create(ctx context.Context, req resource.CreateRe
 	var cfgModel talosClusterResourceModel
 
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfgModel)...)
+
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Fill the CA certificates that were unknown at plan time first: a bundle that
+	// turns out to be invalid or in conflict must fail before anything is done to
+	// the cluster.
+	resp.Diagnostics.Append(resolveClusterCACertificates(ctx, req.Config, &plan)...)
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -342,6 +402,15 @@ func (r *talosClusterResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 
+	// Fill the CA certificates that were unknown at plan time first: a bundle that
+	// turns out to be invalid or in conflict must fail before anything is done to
+	// the cluster.
+	resp.Diagnostics.Append(resolveClusterCACertificates(ctx, req.Config, &plan)...)
+
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	if !cfgModel.ClientConfigurationWO.IsNull() {
 		plan.ClientConfigurationWO = cfgModel.ClientConfigurationWO
 	}
@@ -367,7 +436,7 @@ func (r *talosClusterResource) Update(ctx context.Context, req resource.UpdateRe
 	plan.Endpoint = types.StringValue(endpoint)
 
 	if !plan.KubernetesVersion.Equal(state.KubernetesVersion) {
-		if upgradeErr := talosClusterUpgradeKubernetes(ctxDeadline, endpoint, talosConfig, plan.KubernetesVersion.ValueString()); upgradeErr != nil {
+		if upgradeErr := talosClusterUpgradeKubernetes(ctxDeadline, endpoint, plan.Node.ValueString(), talosConfig, plan.KubernetesVersion.ValueString()); upgradeErr != nil {
 			resp.Diagnostics.AddError("error upgrading Kubernetes", upgradeErr.Error())
 
 			return
@@ -444,7 +513,10 @@ func talosClusterWaitForK8s(ctx context.Context, endpoint string, controlPlaneNo
 }
 
 // talosClusterUpgradeKubernetes runs a rolling Kubernetes upgrade via the talos cluster package.
-func talosClusterUpgradeKubernetes(ctx context.Context, endpoint string, talosConfig *clientconfig.Config, toVersion string) error {
+// The image repositories are taken from the active machine config of node, so
+// repositories overridden there (e.g. a private registry) are kept and only the
+// tag is bumped to toVersion.
+func talosClusterUpgradeKubernetes(ctx context.Context, endpoint, node string, talosConfig *clientconfig.Config, toVersion string) error {
 	c, err := client.New(ctx, client.WithConfig(talosConfig), client.WithEndpoints(endpoint))
 	if err != nil {
 		return err
@@ -466,20 +538,21 @@ func talosClusterUpgradeKubernetes(ctx context.Context, endpoint string, talosCo
 		},
 	}
 
-	opts := k8s.UpgradeOptions{
-		ControlPlaneEndpoint:   endpoint,
-		PrePullImages:          true,
-		UpgradeKubelet:         true,
-		DryRun:                 false,
-		EncoderOpt:             encoder.WithComments(encoder.CommentsDisabled),
-		InventoryPolicy:        ssa.InventoryPolicyAdoptIfNoInventory,
-		ReconcileTimeout:       5 * time.Minute,
-		KubeletImage:           constants.KubeletImage,
-		APIServerImage:         constants.KubernetesAPIServerImage,
-		ControllerManagerImage: constants.KubernetesControllerManagerImage,
-		SchedulerImage:         constants.KubernetesSchedulerImage,
-		ProxyImage:             constants.KubeProxyImage,
+	machineConfig, err := safe.StateGet[*configresource.MachineConfig](
+		client.WithNode(ctx, node),
+		c.State(),
+		cosiresource.NewMetadata(
+			configresource.NamespaceName,
+			configresource.MachineConfigType,
+			configresource.ActiveID,
+			cosiresource.VersionUndefined,
+		),
+	)
+	if err != nil {
+		return fmt.Errorf("error reading machine config of node %s: %w", node, err)
 	}
+
+	opts := talosClusterUpgradeOptions(endpoint, machineConfig.Config())
 
 	fromVersion, err := k8s.DetectLowestVersion(ctx, &clusterState, opts)
 	if err != nil {
@@ -492,6 +565,47 @@ func talosClusterUpgradeKubernetes(ctx context.Context, endpoint string, talosCo
 	}
 
 	return k8s.Upgrade(ctx, &clusterState, opts)
+}
+
+// talosClusterUpgradeOptions builds upgrade-k8s options with the image
+// repositories of cfg. upgrade-k8s appends ":v<version>" to each repository, so
+// the tag and digest of the configured image are dropped. Components without an
+// image in cfg fall back to the Talos default repositories.
+func talosClusterUpgradeOptions(endpoint string, cfg config.Config) k8s.UpgradeOptions {
+	return k8s.UpgradeOptions{
+		ControlPlaneEndpoint:   endpoint,
+		PrePullImages:          true,
+		UpgradeKubelet:         true,
+		DryRun:                 false,
+		EncoderOpt:             encoder.WithComments(encoder.CommentsDisabled),
+		InventoryPolicy:        ssa.InventoryPolicyAdoptIfNoInventory,
+		ReconcileTimeout:       5 * time.Minute,
+		KubeletImage:           imageRepositoryOr(cfg.K8sKubeletConfig(), constants.KubeletImage),
+		APIServerImage:         imageRepositoryOr(cfg.K8sAPIServerConfig(), constants.KubernetesAPIServerImage),
+		ControllerManagerImage: imageRepositoryOr(cfg.K8sControllerManagerConfig(), constants.KubernetesControllerManagerImage),
+		SchedulerImage:         imageRepositoryOr(cfg.K8sSchedulerConfig(), constants.KubernetesSchedulerImage),
+		ProxyImage:             imageRepositoryOr(cfg.K8sProxyConfig(), constants.KubeProxyImage),
+	}
+}
+
+// imageRepositoryOr returns the repository of component's image, or def when
+// the config has no such component or image.
+func imageRepositoryOr(component interface{ Image() string }, def string) string {
+	if component == nil {
+		return def
+	}
+
+	image := component.Image()
+
+	// A digest pin can't be kept across a version change: drop it, then the tag.
+	image, _, _ = strings.Cut(image, "@")
+	image = stripImageTag(image)
+
+	if image == "" {
+		return def
+	}
+
+	return image
 }
 
 // resolveTalosClusterClientConfig builds the Talos client config from the write-only or

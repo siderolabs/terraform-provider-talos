@@ -2344,7 +2344,7 @@ func checkNodeSchematic(resourceName, wantSchematicID string) resource.TestCheck
 
 		defer c.Close() //nolint:errcheck
 
-		items, err := safe.StateListAll[*runtimeres.ExtensionStatus](client.WithNode(ctx, node), c.COSI)
+		items, err := safe.StateListAll[*runtimeres.ExtensionStatus](client.WithNode(ctx, node), c.State())
 		if err != nil {
 			return fmt.Errorf("listing extensions on %s: %w", node, err)
 		}

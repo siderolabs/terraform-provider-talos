@@ -17,8 +17,10 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +54,65 @@ type machineConfigGenerateOptions struct {
 	machineType       machine.Type
 	docsEnabled       bool
 	examplesEnabled   bool
+	// components left out of the generated configuration (`components` attribute)
+	disableKubernetes bool
+	disableEtcd       bool
+}
+
+const (
+	componentsDescription = "Talos components to include in the generated machine configuration (experimental in Talos). " +
+		"Disabling both `kubernetes` and `etcd` generates a configuration for nodes that only run Talos containers (`ContainerConfig`). " +
+		"Kubernetes requires etcd. Disabling Kubernetes requires `talos_version` v1.14 or later. " +
+		"`config_patches` are applied as is and can add Kubernetes or etcd configuration back"
+	componentsKubernetesDescription = "Whether to generate the Kubernetes configuration. Without it, `cluster_name` and `cluster_endpoint` " +
+		"are still required by the schema but are not written to the generated configuration, and `kubernetes_version` has no effect. " +
+		"A `worker` configuration still contains the bootstrap token (`cluster.token`). Defaults to true"
+	componentsEtcdDescription = "Whether to generate the etcd configuration (control plane only, workers never run etcd). " +
+		"Can only be disabled together with `kubernetes`. Defaults to true"
+)
+
+// machineConfigurationComponents is the `components` attribute of talos_machine_configuration.
+// A null object or attribute means enabled.
+type machineConfigurationComponents struct {
+	Kubernetes types.Bool `tfsdk:"kubernetes"`
+	Etcd       types.Bool `tfsdk:"etcd"`
+}
+
+func (c *machineConfigurationComponents) kubernetesDisabled() bool {
+	return c != nil && !c.Kubernetes.IsNull() && !c.Kubernetes.IsUnknown() && !c.Kubernetes.ValueBool()
+}
+
+func (c *machineConfigurationComponents) etcdDisabled() bool {
+	return c != nil && !c.Etcd.IsNull() && !c.Etcd.IsUnknown() && !c.Etcd.ValueBool()
+}
+
+// validateComponents checks a components combination against the version contract.
+func validateComponents(disableKubernetes, disableEtcd bool, versionContract *config.VersionContract, talosVersion string) error {
+	if err := validateComponentsCombination(disableKubernetes, disableEtcd); err != nil {
+		return err
+	}
+
+	return validateComponentsContract(disableKubernetes, versionContract, talosVersion)
+}
+
+// validateComponentsCombination checks the rules that don't depend on the Talos version.
+func validateComponentsCombination(disableKubernetes, disableEtcd bool) error {
+	if disableEtcd && !disableKubernetes {
+		return fmt.Errorf("kubernetes requires etcd: disable kubernetes as well, or keep etcd enabled")
+	}
+
+	return nil
+}
+
+// validateComponentsContract checks the components against the version contract.
+func validateComponentsContract(disableKubernetes bool, versionContract *config.VersionContract, talosVersion string) error {
+	// Before v1.14 the Kubernetes configuration is generated inline in the v1alpha1 document,
+	// and the version contract only drops etcd and the bootstrap token there.
+	if disableKubernetes && !versionContract.MultidocKubernetesConfigSupported() {
+		return fmt.Errorf("disabling kubernetes requires talos_version v1.14 or later, got %q", talosVersion)
+	}
+
+	return nil
 }
 
 func (m *machineConfigGenerateOptions) generate() (string, error) {
@@ -69,6 +130,18 @@ func (m *machineConfigGenerateOptions) generate() (string, error) {
 	versionContract, err := validateVersionContract(m.talosVersion)
 	if err != nil {
 		return "", err
+	}
+
+	if err = validateComponents(m.disableKubernetes, m.disableEtcd, versionContract, m.talosVersion); err != nil {
+		return "", err
+	}
+
+	if m.disableKubernetes {
+		versionContract = versionContract.DisableKubernetes()
+	}
+
+	if m.disableEtcd {
+		versionContract = versionContract.DisableEtcd()
 	}
 
 	genOptions = append(genOptions, generate.WithVersionContract(versionContract))
@@ -843,4 +916,111 @@ func (v ipAddressValidator) MarkdownDescription(ctx context.Context) string {
 // component from one.
 func isDigestPinnedImage(imageRef string) bool {
 	return strings.Contains(imageRef, "@")
+}
+
+// parseK8sEndpoint parses a Kubernetes API endpoint of the form
+// [https://]host[:port][/] and returns it as "host:port", the form expected by
+// cluster.KubernetesClient.ForceEndpoint. ForceEndpoint only strips the scheme,
+// so a trailing slash or path would otherwise end up in the port. The port
+// defaults to the Kubernetes API port when omitted, matching talosctl.
+//
+//nolint:gocyclo,cyclop
+func parseK8sEndpoint(endpoint string) (string, error) {
+	const defaultPort = constants.DefaultControlPlanePort
+
+	invalid := func(reason string) (string, error) {
+		return "", fmt.Errorf("invalid Kubernetes endpoint %q: %s", endpoint, reason)
+	}
+
+	// Bare IPv4 or IPv6, including IPv6 zones.
+	if addr, err := netip.ParseAddr(endpoint); err == nil {
+		return hostPortWithoutScheme(addr.String(), defaultPort), nil
+	}
+
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
+
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return invalid(err.Error())
+	}
+
+	if u.Scheme != "https" {
+		return invalid("only https is supported")
+	}
+
+	if u.Host == "" || u.Hostname() == "" {
+		return invalid("host is empty")
+	}
+
+	if u.User != nil {
+		return invalid("credentials are not allowed")
+	}
+
+	if (u.Path != "" && u.Path != "/") ||
+		u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" {
+		return invalid("paths, queries and fragments are not allowed")
+	}
+
+	host := u.Hostname()
+
+	// IPv6 must be valid and bracketed in URLs.
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return invalid("invalid IPv6 address")
+		}
+
+		if !strings.HasPrefix(u.Host, "[") {
+			return invalid("IPv6 address must be bracketed")
+		}
+	}
+
+	if strings.HasSuffix(u.Host, ":") {
+		return invalid("port is empty")
+	}
+
+	port := defaultPort
+
+	if rawPort := u.Port(); rawPort != "" {
+		n, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || n == 0 {
+			return invalid("invalid port")
+		}
+
+		port = int(n)
+	}
+
+	return hostPortWithoutScheme(host, port), nil
+}
+
+// hostPortWithoutScheme joins host and port the way a URL authority is
+// written, so IPv6 zones keep their %25 escaping, without the leading "//".
+func hostPortWithoutScheme(host string, port int) string {
+	return strings.TrimPrefix((&url.URL{Host: net.JoinHostPort(host, strconv.Itoa(port))}).String(), "//")
+}
+
+type k8sEndpointValidator struct{}
+
+func k8sEndpointValid() k8sEndpointValidator {
+	return k8sEndpointValidator{}
+}
+
+func (v k8sEndpointValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+
+	if _, err := parseK8sEndpoint(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid Kubernetes endpoint", err.Error())
+	}
+}
+
+func (v k8sEndpointValidator) Description(_ context.Context) string {
+	return "Validates that the value is a Kubernetes API endpoint of the form https://<ip or host>:<port>/"
+}
+
+func (v k8sEndpointValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
 }

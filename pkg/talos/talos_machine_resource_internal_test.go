@@ -135,10 +135,10 @@ func TestTalosMachineDrainNode_HonorsConfiguredTimeout(t *testing.T) {
 	t.Parallel()
 
 	cs := fake.NewSimpleClientset(
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}},
+		&corev1.Node{Name: "node1"},
 		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
-			Spec:       corev1.PodSpec{NodeName: "node1"},
+			Name: "pod1", Namespace: "default",
+			Spec: corev1.PodSpec{NodeName: "node1"},
 		},
 	)
 

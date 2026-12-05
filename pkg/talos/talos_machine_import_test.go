@@ -185,7 +185,7 @@ func checkNodeAdoptionSnapshot(resourceName string, check func(nodeAdoptionSnaps
 			return fmt.Errorf("node returned an empty boot ID")
 		}
 
-		cfg, err := safe.StateGet[*configresource.MachineConfig](nodeCtx, c.COSI, configresource.NewMachineConfig(nil).Metadata())
+		cfg, err := safe.StateGet[*configresource.MachineConfig](nodeCtx, c.State(), configresource.NewMachineConfig(nil).Metadata())
 		if err != nil {
 			return err
 		}

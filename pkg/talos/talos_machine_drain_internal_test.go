@@ -40,7 +40,7 @@ func drainTestOptions() drainAroundOptions {
 
 func drainTestNodeObject(ready corev1.ConditionStatus) *corev1.Node {
 	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: drainTestNode},
+		Name: drainTestNode,
 		Status: corev1.NodeStatus{
 			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}},
 		},
@@ -73,13 +73,11 @@ func TestRunDrained_NotReadyNodeIsNotWaitedFor(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		drainTestNodeObject(corev1.ConditionFalse),
-		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "ds", Namespace: "kube-system"}},
+		&appsv1.DaemonSet{Name: "ds", Namespace: "kube-system"},
 		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "ds-pod", Namespace: "kube-system",
-				OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds", APIVersion: "apps/v1", Controller: new(true)}},
-			},
-			Spec: corev1.PodSpec{NodeName: drainTestNode},
+			Name: "ds-pod", Namespace: "kube-system",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds", APIVersion: "apps/v1", Controller: new(true)}},
+			Spec:            corev1.PodSpec{NodeName: drainTestNode},
 		},
 	)
 
@@ -316,8 +314,8 @@ func blockedEvictionClientset(node *corev1.Node) *fake.Clientset {
 	cs := fake.NewSimpleClientset(
 		node,
 		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
-			Spec:       corev1.PodSpec{NodeName: drainTestNode},
+			Name: "pod1", Namespace: "default",
+			Spec: corev1.PodSpec{NodeName: drainTestNode},
 		},
 	)
 
