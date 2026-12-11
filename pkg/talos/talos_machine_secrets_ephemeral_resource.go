@@ -10,6 +10,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
@@ -18,7 +19,10 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-var _ ephemeral.EphemeralResource = &talosMachineSecretsEphemeralResource{}
+var (
+	_ ephemeral.EphemeralResource                   = &talosMachineSecretsEphemeralResource{}
+	_ ephemeral.EphemeralResourceWithValidateConfig = &talosMachineSecretsEphemeralResource{}
+)
 
 type talosMachineSecretsEphemeralResource struct{}
 
@@ -26,6 +30,7 @@ type talosMachineSecretsEphemeralResourceModel struct {
 	TalosVersion        types.String        `tfsdk:"talos_version"`
 	MachineSecrets      machineSecrets      `tfsdk:"machine_secrets"`
 	ClientConfiguration clientConfiguration `tfsdk:"client_configuration"`
+	PostQuantum         types.Bool          `tfsdk:"post_quantum"`
 }
 
 // NewTalosMachineSecretsEphemeralResource implements the ephemeral.EphemeralResource interface.
@@ -49,6 +54,15 @@ func (r *talosMachineSecretsEphemeralResource) Schema(_ context.Context, _ ephem
 					talosVersionValid(),
 				},
 			},
+			"post_quantum": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "Experimental: whether the Talos API certificate authority is post-quantum (ML-DSA). " +
+					"When `true`, a post-quantum CA is generated, which requires `talos_version` v1.15 or newer. " +
+					"When `false`, a classic CA is generated. When unset, the Talos default is used (currently a classic CA). " +
+					"The result holds the type of the generated CA. " +
+					"The Kubernetes and etcd CAs are not affected, as they do not support ML-DSA.",
+			},
 			"machine_secrets": machineSecretsOutputSchemaAttribute(),
 			"client_configuration": schema.SingleNestedAttribute{
 				Attributes: map[string]schema.Attribute{
@@ -71,6 +85,22 @@ func (r *talosMachineSecretsEphemeralResource) Schema(_ context.Context, _ ephem
 			},
 		},
 	}
+}
+
+func (r *talosMachineSecretsEphemeralResource) ValidateConfig(ctx context.Context, req ephemeral.ValidateConfigRequest, resp *ephemeral.ValidateConfigResponse) {
+	var (
+		postQuantum  types.Bool
+		talosVersion types.String
+	)
+
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("post_quantum"), &postQuantum)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("talos_version"), &talosVersion)...)
+
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	resp.Diagnostics.Append(validatePostQuantumTalosVersion(postQuantum, talosVersion)...)
 }
 
 func (r *talosMachineSecretsEphemeralResource) Open(ctx context.Context, req ephemeral.OpenRequest, resp *ephemeral.OpenResponse) {
@@ -113,7 +143,7 @@ func (r *talosMachineSecretsEphemeralResource) Open(ctx context.Context, req eph
 	}
 
 	// Generate secrets
-	secretsBundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), versionContract)
+	secretsBundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), versionContract, postQuantumBundleOptions(config.PostQuantum)...)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"failed to generate secrets bundle",
@@ -134,6 +164,7 @@ func (r *talosMachineSecretsEphemeralResource) Open(ctx context.Context, req eph
 	// Build the ephemeral model (without ID field)
 	result := talosMachineSecretsEphemeralResourceModel{
 		TalosVersion:        types.StringValue(talosVersion),
+		PostQuantum:         temp.PostQuantum, // the type of the generated Talos API CA
 		MachineSecrets:      temp.MachineSecrets,
 		ClientConfiguration: temp.ClientConfiguration,
 	}

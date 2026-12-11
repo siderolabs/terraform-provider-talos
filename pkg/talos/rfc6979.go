@@ -13,6 +13,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/asn1"
 	"io"
@@ -35,6 +36,23 @@ func (s *deterministicECDSASigner) Sign(_ io.Reader, digest []byte, _ crypto.Sig
 	return asn1.Marshal(struct {
 		R, S *big.Int
 	}{r, ss})
+}
+
+// mldsaSeedSize is the size of an ML-DSA private key seed.
+const mldsaSeedSize = 32
+
+// deterministicMLDSASigner wraps an ML-DSA private key and produces deterministic
+// signatures (FIPS 204) instead of hedged ones.
+type deterministicMLDSASigner struct {
+	key *mldsa.PrivateKey
+}
+
+func (s *deterministicMLDSASigner) Public() crypto.PublicKey {
+	return s.key.Public()
+}
+
+func (s *deterministicMLDSASigner) Sign(_ io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return s.key.SignDeterministic(message, opts)
 }
 
 // rfc6979Sign computes an ECDSA signature using the deterministic nonce

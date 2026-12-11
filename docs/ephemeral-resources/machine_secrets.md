@@ -17,6 +17,7 @@ Generate machine secrets for Talos cluster. This is an ephemeral resource that d
 
 ### Optional
 
+- `post_quantum` (Boolean) Experimental: whether the Talos API certificate authority is post-quantum (ML-DSA). When `true`, a post-quantum CA is generated, which requires `talos_version` v1.15 or newer. When `false`, a classic CA is generated. When unset, the Talos default is used (currently a classic CA). The result holds the type of the generated CA. The Kubernetes and etcd CAs are not affected, as they do not support ML-DSA.
 - `talos_version` (String) The Talos version contract used to generate the secrets. Example values: `v1.12`, `v1.12.1`, `1.12`, `1.12.1`
 
 ### Read-Only

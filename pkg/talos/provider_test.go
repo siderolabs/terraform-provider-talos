@@ -34,6 +34,9 @@ type dynamicConfig struct {
 	WithBootstrap          bool
 	WithRetrieveKubeConfig bool
 	WithClusterHealth      bool
+
+	// PostQuantum generates a post-quantum (ML-DSA) Talos API CA (requires Talos v1.15+)
+	PostQuantum bool
 }
 
 const (
@@ -52,7 +55,11 @@ func (c *dynamicConfig) render() string {
 	c.IsoURL = fmt.Sprintf("https://github.com/siderolabs/talos/releases/download/%s/metal-amd64.iso", gendata.VersionTag)
 
 	configTemplate := `
-resource "talos_machine_secrets" "this" {}
+resource "talos_machine_secrets" "this" {
+{{- if .PostQuantum }}
+  post_quantum = true
+{{- end }}
+}
 
 resource "libvirt_volume" "cp" {
   name = "{{ .ResourceName }}"
