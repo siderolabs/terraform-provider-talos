@@ -26,6 +26,7 @@ type talosMachineSecretsEphemeralResourceModel struct {
 	TalosVersion        types.String        `tfsdk:"talos_version"`
 	MachineSecrets      machineSecrets      `tfsdk:"machine_secrets"`
 	ClientConfiguration clientConfiguration `tfsdk:"client_configuration"`
+	PostQuantum         types.Bool          `tfsdk:"post_quantum"`
 }
 
 // NewTalosMachineSecretsEphemeralResource implements the ephemeral.EphemeralResource interface.
@@ -48,6 +49,13 @@ func (r *talosMachineSecretsEphemeralResource) Schema(_ context.Context, _ ephem
 				Validators: []validator.String{
 					talosVersionValid(),
 				},
+			},
+			"post_quantum": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "Generate a post-quantum (ML-DSA) Talos API certificate authority instead of a classic one. " +
+					"The Kubernetes and etcd CAs are not affected, as they do not support ML-DSA. " +
+					"Requires `talos_version` v1.15 or newer. Defaults to `false`.",
 			},
 			"machine_secrets": machineSecretsOutputSchemaAttribute(),
 			"client_configuration": schema.SingleNestedAttribute{
@@ -113,7 +121,7 @@ func (r *talosMachineSecretsEphemeralResource) Open(ctx context.Context, req eph
 	}
 
 	// Generate secrets
-	secretsBundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), versionContract)
+	secretsBundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), versionContract, postQuantumBundleOptions(config.PostQuantum.ValueBool())...)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"failed to generate secrets bundle",
@@ -134,6 +142,7 @@ func (r *talosMachineSecretsEphemeralResource) Open(ctx context.Context, req eph
 	// Build the ephemeral model (without ID field)
 	result := talosMachineSecretsEphemeralResourceModel{
 		TalosVersion:        types.StringValue(talosVersion),
+		PostQuantum:         types.BoolValue(config.PostQuantum.ValueBool()),
 		MachineSecrets:      temp.MachineSecrets,
 		ClientConfiguration: temp.ClientConfiguration,
 	}

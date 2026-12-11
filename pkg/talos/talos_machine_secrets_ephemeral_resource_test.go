@@ -117,3 +117,33 @@ resource "echo" "test" {}
 		},
 	})
 }
+
+func TestAccTalosMachineSecretsEphemeralResourcePostQuantum(t *testing.T) {
+	t.Parallel()
+
+	resource.UnitTest(t, resource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_10_0),
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactoriesWithEcho,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+ephemeral "talos_machine_secrets" "this" {
+	post_quantum = true
+}
+
+provider "echo" {
+	data = ephemeral.talos_machine_secrets.this
+}
+
+resource "echo" "test" {}
+`,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("post_quantum"), knownvalue.Bool(true)),
+					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("client_configuration").AtMapKey("client_certificate"), knownvalue.NotNull()),
+				},
+			},
+		},
+	})
+}
