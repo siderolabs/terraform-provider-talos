@@ -28,6 +28,12 @@ Talos now only removes the cordons it set itself, and marks them with `talos.dev
 `talos_machine_disks` has new `device_mapper_kind`, `device_mapper_name` and `device_mapper_uuid` attributes.
 """
 
+    [notes.talos_machine_secrets]
+        title = "talos_machine_secrets"
+        description = """\
+`talos_machine_secrets` and its ephemeral resource have a new `post_quantum` option that generates a post-quantum (ML-DSA) Talos API certificate authority, and needs `talos_version` 1.15 or newer. Changing it on an existing resource replaces the secrets. Importing a secrets bundle with a post-quantum CA sets it automatically.
+"""
+
     [notes.talos_cluster]
         title = "talos_cluster"
         description = """\

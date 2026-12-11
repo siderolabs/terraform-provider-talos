@@ -54,6 +54,7 @@ type talosMachineSecretsResourceModelV1 struct {
 	TalosVersion        types.String        `tfsdk:"talos_version"`
 	MachineSecrets      machineSecrets      `tfsdk:"machine_secrets"`
 	ClientConfiguration clientConfiguration `tfsdk:"client_configuration"`
+	PostQuantum         types.Bool          `tfsdk:"post_quantum"`
 }
 
 type clientConfiguration struct {
@@ -131,6 +132,14 @@ func (r *talosMachineSecretsResource) Schema(_ context.Context, _ resource.Schem
 				},
 				PlanModifiers: []planmodifier.String{
 					talosMachineFeaturesVersionDefaults(),
+				},
+			},
+			"post_quantum": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: postQuantumDescription,
+				PlanModifiers: []planmodifier.Bool{
+					postQuantumPlanModifier(),
 				},
 			},
 			"machine_secrets": machineSecretsOutputSchemaAttribute(),
@@ -283,7 +292,7 @@ func (r *talosMachineSecretsResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	secretsBundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), versionContract)
+	secretsBundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), versionContract, postQuantumBundleOptions(plan.PostQuantum.ValueBool())...)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"failed to generate secrets bundle",
@@ -401,6 +410,15 @@ func (r *talosMachineSecretsResource) Update(ctx context.Context, req resource.U
 		return
 	}
 
+	var postQuantum types.Bool
+
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("post_quantum"), &postQuantum)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("post_quantum"), postQuantum)...)
+
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	clientConfigurationPath := path.Root("client_configuration")
 
 	var obj types.Object
@@ -504,6 +522,66 @@ func (r *talosMachineSecretsResource) Update(ctx context.Context, req resource.U
 }
 
 func (r *talosMachineSecretsResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
+}
+
+const postQuantumDescription = "Generate a post-quantum (ML-DSA) Talos API certificate authority instead of a classic one. " +
+	"The Kubernetes and etcd CAs are not affected, as they do not support ML-DSA. Requires `talos_version` v1.15 or newer. " +
+	"Changing it replaces the secrets. Defaults to `false`, and is set from the CA when a secrets bundle is imported."
+
+// postQuantumBundleOptions returns the secrets bundle options for the post_quantum attribute.
+func postQuantumBundleOptions(postQuantum bool) []secrets.Option {
+	if !postQuantum {
+		return nil
+	}
+
+	return []secrets.Option{secrets.WithPQC(secrets.PKITalos)}
+}
+
+// postQuantumPlanModifier defaults post_quantum to false and requires replacement when it changes.
+//
+// State written before the attribute existed has it null, which is treated as false.
+func postQuantumPlanModifier() planmodifier.Bool {
+	return &postQuantumModifier{}
+}
+
+type postQuantumModifier struct{}
+
+var _ planmodifier.Bool = (*postQuantumModifier)(nil)
+
+func (m *postQuantumModifier) Description(_ context.Context) string {
+	return "defaults post_quantum to false, and requires replacement when it changes"
+}
+
+func (m *postQuantumModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m *postQuantumModifier) PlanModifyBool(_ context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+	// create: default to false
+	if req.State.Raw.IsNull() {
+		if req.ConfigValue.IsNull() {
+			resp.PlanValue = types.BoolValue(false)
+		}
+
+		return
+	}
+
+	// destroy
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+
+	current := req.StateValue.ValueBool() // null state counts as false
+
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		resp.PlanValue = req.StateValue
+
+		return
+	}
+
+	if req.ConfigValue.ValueBool() != current {
+		resp.RequiresReplace = true
+	}
 }
 
 func talosMachineFeaturesVersionDefaults() planmodifier.String {
@@ -634,6 +712,12 @@ func (r *talosMachineSecretsResource) ImportState(ctx context.Context, req resou
 
 	if secretsBundle.Secrets.AESCBCEncryptionSecret != "" {
 		state.TalosVersion = basetypes.NewStringValue("v1.2")
+	}
+
+	// a post-quantum CA needs at least Talos 1.15, and the actual version can't be told from the
+	// bundle, so use the oldest contract which supports it (like v1.3 / v1.2 above)
+	if state.PostQuantum.ValueBool() {
+		state.TalosVersion = basetypes.NewStringValue("v1.15")
 	}
 
 	// Set state to fully populated data

@@ -5,12 +5,18 @@
 package talos_test
 
 import (
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/siderolabs/talos/pkg/machinery/gendata"
 	"golang.org/x/mod/semver"
 
@@ -432,6 +438,165 @@ func TestAccTalosMachineSecretsResourceUpgrade3(t *testing.T) { //nolint:dupl
 			},
 		},
 	})
+}
+
+func TestAccTalosMachineSecretsResourcePostQuantum(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	var firstSecret string
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccTalosMachineSecretsResourcePostQuantumConfig("true"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "post_quantum", "true"),
+					resource.TestCheckResourceAttrSet(address, "machine_secrets.certs.os.cert"),
+					resource.TestCheckResourceAttrSet(address, "client_configuration.client_certificate"),
+					func(s *terraform.State) error {
+						firstSecret = s.RootModule().Resources[address].Primary.Attributes["machine_secrets.cluster.secret"]
+
+						return nil
+					},
+					testAccCheckOSCAIsPostQuantum(address, true),
+				),
+			},
+			// no changes on re-plan
+			{
+				Config:   testAccTalosMachineSecretsResourcePostQuantumConfig("true"),
+				PlanOnly: true,
+			},
+			// unsetting it keeps the current value
+			{
+				Config:   testAccTalosMachineSecretsResourceConfig(""),
+				PlanOnly: true,
+			},
+			// disabling replaces the secrets
+			{
+				Config: testAccTalosMachineSecretsResourcePostQuantumConfig("false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "post_quantum", "false"),
+					testAccCheckOSCAIsPostQuantum(address, false),
+					func(s *terraform.State) error {
+						if s.RootModule().Resources[address].Primary.Attributes["machine_secrets.cluster.secret"] == firstSecret {
+							return errors.New("secrets were not regenerated")
+						}
+
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+func TestAccTalosMachineSecretsResourcePostQuantumImport(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// import a bundle with a post-quantum Talos CA from a secrets.yaml file
+			{
+				Config:             testAccTalosMachineSecretsResourceConfig(""),
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateId:      "testdata/secrets-pqc.yaml",
+			},
+			// no changes when post_quantum is unset
+			{
+				Config:   testAccTalosMachineSecretsResourceConfig(""),
+				PlanOnly: true,
+			},
+			// no changes when post_quantum is set to match the imported CA
+			{
+				Config:   testAccTalosMachineSecretsResourcePostQuantumConfig("true"),
+				PlanOnly: true,
+			},
+			{
+				Config: testAccTalosMachineSecretsResourceConfig(""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "post_quantum", "true"),
+					resource.TestCheckResourceAttr(address, "talos_version", "v1.15"),
+					resource.TestCheckResourceAttrSet(address, "client_configuration.client_certificate"),
+					testAccCheckOSCAIsPostQuantum(address, true),
+				),
+			},
+			// setting it to false would replace the imported secrets
+			{
+				Config: testAccTalosMachineSecretsResourcePostQuantumConfig("false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+func TestAccTalosMachineSecretsResourcePostQuantumOldVersion(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+resource "talos_machine_secrets" "this" {
+	talos_version = "v1.14"
+	post_quantum  = true
+}
+`,
+				ExpectError: regexp.MustCompile("requires Talos v1.15"),
+			},
+		},
+	})
+}
+
+func testAccCheckOSCAIsPostQuantum(address string, expected bool) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		encoded := s.RootModule().Resources[address].Primary.Attributes["machine_secrets.certs.os.cert"]
+
+		certPEM, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return err
+		}
+
+		block, _ := pem.Decode(certPEM)
+		if block == nil {
+			return errors.New("no PEM block in OS CA certificate")
+		}
+
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+
+		if got := cert.PublicKeyAlgorithm == x509.MLDSA; got != expected {
+			return fmt.Errorf("OS CA post-quantum = %t, expected %t (algorithm %s)", got, expected, cert.PublicKeyAlgorithm)
+		}
+
+		return nil
+	}
+}
+
+func testAccTalosMachineSecretsResourcePostQuantumConfig(postQuantum string) string {
+	return fmt.Sprintf(`
+resource "talos_machine_secrets" "this" {
+	post_quantum = %s
+}
+`, postQuantum)
 }
 
 func testAccTalosMachineSecretsResourceConfig(talosConfigVersion string) string {
