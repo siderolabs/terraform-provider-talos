@@ -108,6 +108,9 @@ a disk image, like `equinixMetal`.
         - rock5t
         - friendlyelec-cm3588-nas
         - rock5b-plus
+        - soquartz-cm4
+        - rockpi-e
+        - outsight-alb2
 
 ### Read-Only
 
