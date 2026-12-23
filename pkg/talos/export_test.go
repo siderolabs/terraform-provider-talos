@@ -14,6 +14,11 @@ var (
 	TalosMachineWaitForBoot            = talosMachineWaitForBoot
 	TalosMachineRebootBeforeBootstrap  = talosMachineRebootBeforeBootstrap
 	ValidateMachineConfigurationConfig = validateMachineConfigurationConfig
+	RedactedConfigDiff                 = redactedConfigDiff
+	RedactConfig                       = redactConfig
+	TalosMachineLiveConfigBytes        = talosMachineLiveConfigBytes
+	TalosClientTFConfigToClientConfig  = talosClientTFConfigToTalosClientConfig
+	GenerateClientConfigurationWithTTL = generateClientConfigurationWithTTL
 )
 
 // MachineConfigurationComponents is the model of the talos_machine_configuration `components` attribute.

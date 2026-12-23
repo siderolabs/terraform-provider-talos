@@ -173,6 +173,7 @@ If you use `talos_machine` without `talos_cluster`, leave `ignore_kubernetes_upg
 > Note: Any changes to *on_destroy* block has to be applied first by running *terraform apply* first,
 then a subsequent *terraform destroy* for the changes to take effect due to limitations in Terraform provider framework. (see [below for nested schema](#nestedatt--on_destroy))
 - `reboot_mode` (String) Reboot mode for OS upgrades: DEFAULT or POWERCYCLE.
+- `show_config_diff` (Boolean) Experimental: when true, `terraform plan` shows a warning with the diff between the machine configuration currently active on the node and the planned one. Only the secrets Talos knows of (tokens, CA keys, registry passwords, ...) are redacted: anything else, such as environment variables, files, extra arguments or inline manifests, is shown as is, so do not enable it if those hold secrets. The secrets Talos adds in the future are redacted once the provider is built with that Talos version. Needs the node to be reachable and the client configuration to be known at plan time, otherwise no diff is shown. Terraform plans again when applying, so the warning is shown a second time, and long lines of the diff are wrapped by Terraform.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
