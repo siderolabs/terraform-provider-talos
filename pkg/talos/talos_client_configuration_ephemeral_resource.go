@@ -43,8 +43,8 @@ func (r *talosClientConfigurationEphemeralResource) Schema(_ context.Context, _ 
 	resp.Schema = schema.Schema{
 		Description: "Generate client configuration for a Talos cluster from machine secrets. " +
 			"This is an ephemeral resource that does not persist secrets in Terraform state. " +
-			"The admin client certificate is generated with pinned timestamps so talos_config " +
-			"is byte-identical on every open as long as machine_secrets and not_before are unchanged.",
+			"A new admin client certificate and key are generated on every open, so talos_config changes every time: " +
+			"to store it in another resource, use a write-only argument of that resource.",
 		Attributes: map[string]schema.Attribute{
 			"cluster_name": schema.StringAttribute{
 				Required:    true,
@@ -57,9 +57,8 @@ func (r *talosClientConfigurationEphemeralResource) Schema(_ context.Context, _ 
 			"not_before": schema.StringAttribute{
 				Optional: true,
 				Description: "RFC3339 timestamp to use as the NotBefore field of the generated admin client certificate. " +
-					"When set, the certificate validity starts at this time and ends at not_before + crt_ttl. " +
-					"Persist this value in a terraform_data resource so it is stable across plans and the " +
-					"generated talos_config is byte-identical on every open. " +
+					"When set, the certificate validity starts at this time (Talos backdates it slightly to allow for " +
+					"clock skew) and ends at not_before + crt_ttl. " +
 					"When omitted, the certificate uses the OS CA's own NotBefore/NotAfter timestamps.",
 				Validators: []validator.String{
 					rfc3339Valid(),
@@ -167,7 +166,7 @@ func (r *talosClientConfigurationEphemeralResource) Open(ctx context.Context, re
 		return
 	}
 
-	cc, err := generateClientConfiguration(secretsBundle, config.ClusterName.ValueString(), notBefore, notAfter)
+	cc, err := generateClientConfiguration(secretsBundle, notBefore, notAfter)
 	if err != nil {
 		resp.Diagnostics.AddError("failed to generate client configuration", err.Error())
 

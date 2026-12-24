@@ -210,8 +210,8 @@ The kubeconfig is generated locally from the Kubernetes CA key — no live clust
 ### Simple usage (CA-pinned timestamps)
 
 When `not_before` is omitted, the admin certificate validity window is taken from the K8s CA's
-own timestamps (set once when the cluster was created). The output is byte-identical on every
-plan as long as `machine_secrets` does not change.
+own timestamps (set once when the cluster was created). A new admin certificate and key are
+generated on every open, so `kubeconfig_raw` is different every time.
 
 ```terraform
 # Retrieve stored secrets from Vault
@@ -241,11 +241,11 @@ output "kubeconfig" {
 
 ### Recommended pattern for Vault-backed workflows (explicit `not_before`)
 
-When storing `kubeconfig_raw` in a Vault KV secret (or any resource that detects byte changes),
-use a `terraform_data` resource to persist a stable `not_before` timestamp in Terraform state.
-This pins the admin certificate validity window so `kubeconfig_raw` is byte-identical across
-all plan invocations — no `ignore_changes` or `data_json_wo_version` bumps required until you
-explicitly rotate the certificate.
+When storing `kubeconfig_raw` in a Vault KV secret (or any other resource), use a write-only
+argument such as `data_json_wo`: as `kubeconfig_raw` changes on every open, a regular argument
+would show a change on every plan. The stored kubeconfig is only replaced when
+`data_json_wo_version` changes. A `terraform_data` resource can persist `not_before` in
+Terraform state, to pin the validity window of the admin certificate.
 
 ```terraform
 # Persist the admin cert NotBefore timestamp in regular Terraform state.
@@ -267,8 +267,8 @@ ephemeral "talos_cluster_kubeconfig" "this" {
   crt_ttl         = "87600h"
 }
 
-# Store kubeconfig in Vault — kubeconfig_raw is stable so this resource
-# only updates when machine_secrets or not_before change.
+# Store kubeconfig in Vault: the write-only value is only written again
+# when data_json_wo_version changes.
 resource "vault_kv_secret_v2" "kubeconfig" {
   mount = "secret"
   name  = "kubeconfig-prod-cluster"
@@ -279,7 +279,7 @@ resource "vault_kv_secret_v2" "kubeconfig" {
 ```
 
 **Certificate rotation**: taint `terraform_data.kubeconfig_nbf` to force a new `not_before`,
-which produces a new cert and triggers a `data_json_wo_version` bump on the Vault secret.
+and bump `data_json_wo_version` to store the new kubeconfig in Vault.
 
 **Note**: The kubeconfig is generated locally from the machine secrets and does not require
 a running cluster.

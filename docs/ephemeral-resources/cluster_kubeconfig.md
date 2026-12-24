@@ -3,12 +3,12 @@
 page_title: "talos_cluster_kubeconfig Ephemeral Resource - talos"
 subcategory: ""
 description: |-
-  Generate a kubeconfig for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. The admin client certificate is generated with pinned timestamps so kubeconfig_raw is byte-identical on every open as long as machine_secrets and not_before are unchanged.
+  Generate a kubeconfig for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. A new admin client certificate and key are generated on every open, so kubeconfig_raw changes every time: to store it in another resource, use a write-only argument of that resource.
 ---
 
 # talos_cluster_kubeconfig (Ephemeral Resource)
 
-Generate a kubeconfig for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. The admin client certificate is generated with pinned timestamps so kubeconfig_raw is byte-identical on every open as long as machine_secrets and not_before are unchanged.
+Generate a kubeconfig for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. A new admin client certificate and key are generated on every open, so kubeconfig_raw changes every time: to store it in another resource, use a write-only argument of that resource.
 
 ## Example Usage
 
@@ -21,9 +21,9 @@ ephemeral "talos_cluster_kubeconfig" "this" {
   endpoint        = "https://10.5.0.2:6443"
 }
 
-# Recommended pattern for stable kubeconfig when storing in a secret manager:
-# Persist not_before in terraform_data so the admin cert timestamps are fixed
-# across plan invocations and kubeconfig_raw is byte-identical on every open.
+# Pin the validity window of the admin certificate: persist not_before in
+# terraform_data. A new certificate is still generated on every open, so store
+# kubeconfig_raw with a write-only argument (e.g. data_json_wo in Vault).
 resource "terraform_data" "kubeconfig_nbf" {
   input = plantimestamp()
   lifecycle {
@@ -52,7 +52,7 @@ ephemeral "talos_cluster_kubeconfig" "stable" {
 ### Optional
 
 - `crt_ttl` (String) The lifetime of the generated admin client certificate as a Go duration string (e.g. "8760h" for 1 year, "87600h" for 10 years). Defaults to "87600h" (10 years). Only used when not_before is set; when not_before is omitted the cert uses the K8s CA's NotAfter directly.
-- `not_before` (String) RFC3339 timestamp to use as the NotBefore field of the generated admin client certificate. When set, the certificate validity starts at this time and ends at not_before + crt_ttl. Persist this value in a terraform_data resource so it is stable across plans and the generated kubeconfig_raw is byte-identical on every open. When omitted, the certificate uses the K8s CA's own NotBefore/NotAfter timestamps.
+- `not_before` (String) RFC3339 timestamp to use as the NotBefore field of the generated admin client certificate. When set, the certificate validity starts at this time and ends at not_before + crt_ttl. When omitted, the certificate uses the K8s CA's own NotBefore/NotAfter timestamps.
 
 ### Read-Only
 

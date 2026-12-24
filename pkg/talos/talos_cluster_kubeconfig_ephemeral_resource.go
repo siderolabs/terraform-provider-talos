@@ -6,14 +6,8 @@ package talos
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/sha256"
 	stdlibx509 "crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
-	"math/big"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -22,8 +16,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/siderolabs/crypto/x509"
 	"github.com/siderolabs/talos/pkg/machinery/config/generate/secrets"
-	"golang.org/x/crypto/hkdf"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -55,8 +49,8 @@ func (r *talosClusterKubeConfigEphemeralResource) Schema(_ context.Context, _ ep
 	resp.Schema = schema.Schema{
 		Description: "Generate a kubeconfig for a Talos cluster from machine secrets. " +
 			"This is an ephemeral resource that does not persist secrets in Terraform state. " +
-			"The admin client certificate is generated with pinned timestamps so kubeconfig_raw " +
-			"is byte-identical on every open as long as machine_secrets and not_before are unchanged.",
+			"A new admin client certificate and key are generated on every open, so kubeconfig_raw changes every time: " +
+			"to store it in another resource, use a write-only argument of that resource.",
 		Attributes: map[string]schema.Attribute{
 			"machine_secrets": machineSecretsSchemaAttribute(),
 			"cluster_name": schema.StringAttribute{
@@ -74,8 +68,6 @@ func (r *talosClusterKubeConfigEphemeralResource) Schema(_ context.Context, _ ep
 				Optional: true,
 				Description: "RFC3339 timestamp to use as the NotBefore field of the generated admin client certificate. " +
 					"When set, the certificate validity starts at this time and ends at not_before + crt_ttl. " +
-					"Persist this value in a terraform_data resource so it is stable across plans and the " +
-					"generated kubeconfig_raw is byte-identical on every open. " +
 					"When omitted, the certificate uses the K8s CA's own NotBefore/NotAfter timestamps.",
 				Validators: []validator.String{
 					rfc3339Valid(),
@@ -193,98 +185,35 @@ type KubeconfigResult struct {
 	ClientKeyPEM  []byte // PEM-encoded admin client private key
 }
 
-// GenerateKubeconfig generates a kubeconfig from the provided secrets bundle.
+// GenerateKubeconfig generates a kubeconfig from the provided secrets bundle, with an admin client certificate
+// valid from notBefore to notAfter.
 //
-// The admin client certificate and key are derived deterministically using HKDF
-// (RFC 5869) seeded from the K8s CA private key and all cert-relevant inputs.
-// Same inputs always produce byte-identical output — no crypto/rand is used.
+// The certificate is issued like Talos does for talosctl kubeconfig (kubeconfig.Generate, which can't take the
+// validity period): with siderolabs/crypto, so the key type of the certificate always follows the Kubernetes CA
+// (e.g. ECDSA P-256 or P-384, ML-DSA), and the key and signature use fresh randomness.
 func GenerateKubeconfig(bundle *secrets.Bundle, clusterName, endpoint string, notBefore, notAfter time.Time) (*KubeconfigResult, error) {
-	// Parse CA certificate and private key from PEM.
-	caCertBlock, _ := pem.Decode(bundle.Certs.K8s.Crt)
-	if caCertBlock == nil {
-		return nil, fmt.Errorf("error decoding K8s CA certificate PEM")
-	}
-
-	caCert, err := stdlibx509.ParseCertificate(caCertBlock.Bytes)
+	k8sCA, err := x509.NewCertificateAuthorityFromCertificateAndKey(bundle.Certs.K8s)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing K8s CA certificate: %w", err)
+		return nil, fmt.Errorf("error parsing K8s CA: %w", err)
 	}
 
-	caKeyBlock, _ := pem.Decode(bundle.Certs.K8s.Key)
-	if caKeyBlock == nil {
-		return nil, fmt.Errorf("error decoding K8s CA private key PEM")
-	}
-
-	caKey, err := stdlibx509.ParseECPrivateKey(caKeyBlock.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing K8s CA private key: %w", err)
-	}
-
-	// Build a deterministic byte stream via HKDF (RFC 5869). The secret is the
-	// CA private key (stable in machine_secrets); the info string binds all
-	// inputs that affect the cert so different parameters produce different keys.
-	info := fmt.Sprintf("talos-kubeconfig:v1:%s:%s:%d:%d", clusterName, endpoint, notBefore.Unix(), notAfter.Unix())
-	deterministicReader := hkdf.New(sha256.New, bundle.Certs.K8s.Key, []byte("talos-kubeconfig-v1"), []byte(info))
-
-	// Derive admin client ECDSA private key deterministically from HKDF output.
-	// ecdsa.ParseRawPrivateKey constructs a key from raw bytes without using
-	// crypto/rand (unlike ecdsa.GenerateKey which ignores the reader in Go 1.26+).
-	adminKeyBytes := make([]byte, 32) // P-256 key size
-	if _, err = deterministicReader.Read(adminKeyBytes); err != nil {
-		return nil, fmt.Errorf("error deriving admin key bytes: %w", err)
-	}
-
-	adminKey, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), adminKeyBytes)
-	if err != nil {
-		// The HKDF output might produce an invalid scalar (0 or >= n).
-		// In practice this is astronomically unlikely for P-256 but handle it.
-		return nil, fmt.Errorf("error parsing derived admin key: %w", err)
-	}
-
-	// Deterministic serial number from the same HKDF stream.
-	serialBytes := make([]byte, 16)
-	if _, err = deterministicReader.Read(serialBytes); err != nil {
-		return nil, fmt.Errorf("error deriving serial number: %w", err)
-	}
-
-	serialNumber := new(big.Int).SetBytes(serialBytes)
-
-	// Build and sign the admin client certificate.
-	template := &stdlibx509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			CommonName:   "admin",
-			Organization: []string{"system:masters"},
-		},
-		NotBefore: notBefore,
-		NotAfter:  notAfter,
-		KeyUsage:  stdlibx509.KeyUsageDigitalSignature | stdlibx509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []stdlibx509.ExtKeyUsage{
+	clientCert, err := x509.NewKeyPair(
+		k8sCA,
+		x509.CommonName("admin"),
+		x509.Organization("system:masters"),
+		x509.NotBefore(notBefore),
+		x509.NotAfter(notAfter),
+		x509.KeyUsage(stdlibx509.KeyUsageDigitalSignature|stdlibx509.KeyUsageKeyEncipherment),
+		x509.ExtKeyUsage([]stdlibx509.ExtKeyUsage{
 			stdlibx509.ExtKeyUsageClientAuth,
-		},
-	}
-
-	// Use RFC 6979 deterministic signer for the CA signature. Go 1.26+ ignores
-	// the io.Reader in ecdsa.Sign and always uses system randomness, so we must
-	// implement deterministic ECDSA ourselves via a custom crypto.Signer.
-	caSigner := &deterministicECDSASigner{key: caKey}
-
-	// The rand reader is unused: serial number is set explicitly and signing
-	// goes through our deterministic crypto.Signer.
-	certDER, err := stdlibx509.CreateCertificate(nil, template, caCert, &adminKey.PublicKey, caSigner)
+		}),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("error signing admin certificate: %w", err)
+		return nil, fmt.Errorf("error generating admin client certificate: %w", err)
 	}
 
-	// PEM-encode the client cert and key.
-	clientCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-
-	adminKeyDER, err := stdlibx509.MarshalECPrivateKey(adminKey)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling admin private key: %w", err)
-	}
-
-	clientKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: adminKeyDER})
+	clientCertPEM := clientCert.CrtPEM
+	clientKeyPEM := clientCert.KeyPEM
 
 	// Assemble kubeconfig.
 	cfg := clientcmdapi.Config{

@@ -3,12 +3,12 @@
 page_title: "talos_client_configuration Ephemeral Resource - talos"
 subcategory: ""
 description: |-
-  Generate client configuration for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. The admin client certificate is generated with pinned timestamps so talos_config is byte-identical on every open as long as machine_secrets and not_before are unchanged.
+  Generate client configuration for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. A new admin client certificate and key are generated on every open, so talos_config changes every time: to store it in another resource, use a write-only argument of that resource.
 ---
 
 # talos_client_configuration (Ephemeral Resource)
 
-Generate client configuration for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. The admin client certificate is generated with pinned timestamps so talos_config is byte-identical on every open as long as machine_secrets and not_before are unchanged.
+Generate client configuration for a Talos cluster from machine secrets. This is an ephemeral resource that does not persist secrets in Terraform state. A new admin client certificate and key are generated on every open, so talos_config changes every time: to store it in another resource, use a write-only argument of that resource.
 
 
 
@@ -25,7 +25,7 @@ Generate client configuration for a Talos cluster from machine secrets. This is 
 - `crt_ttl` (String) The lifetime of the generated admin client certificate as a Go duration string (e.g. "8760h" for 1 year, "87600h" for 10 years). Defaults to "87600h" (10 years). Only used when not_before is set; when not_before is omitted the cert uses the OS CA's NotAfter directly.
 - `endpoints` (List of String) endpoints to set in the generated config
 - `nodes` (List of String) nodes to set in the generated config
-- `not_before` (String) RFC3339 timestamp to use as the NotBefore field of the generated admin client certificate. When set, the certificate validity starts at this time and ends at not_before + crt_ttl. Persist this value in a terraform_data resource so it is stable across plans and the generated talos_config is byte-identical on every open. When omitted, the certificate uses the OS CA's own NotBefore/NotAfter timestamps.
+- `not_before` (String) RFC3339 timestamp to use as the NotBefore field of the generated admin client certificate. When set, the certificate validity starts at this time (Talos backdates it slightly to allow for clock skew) and ends at not_before + crt_ttl. When omitted, the certificate uses the OS CA's own NotBefore/NotAfter timestamps.
 
 ### Read-Only
 

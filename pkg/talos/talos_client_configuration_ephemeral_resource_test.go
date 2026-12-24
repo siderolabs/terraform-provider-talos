@@ -10,7 +10,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
-	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 	"github.com/hashicorp/terraform-plugin-testing/tfversion"
@@ -122,105 +121,6 @@ provider "echo" {
 resource "echo" "test" {}
 `,
 				ExpectError: regexp.MustCompile(`unable to parse duration "not-a-duration"`),
-			},
-		},
-	})
-}
-
-// TestAccTalosClientConfigurationEphemeralResourceDeterminism tests that two opens with
-// identical inputs (CA-pinned, no not_before) produce byte-identical talos_config.
-func TestAccTalosClientConfigurationEphemeralResourceDeterminism(t *testing.T) {
-	t.Parallel()
-
-	cfg := `
-resource "talos_machine_secrets" "this" {}
-
-ephemeral "talos_client_configuration" "this" {
-	cluster_name    = "test-cluster"
-	machine_secrets = talos_machine_secrets.this.machine_secrets
-	endpoints       = ["10.0.0.1"]
-}
-
-provider "echo" {
-	data = {
-		talos_config = ephemeral.talos_client_configuration.this.talos_config
-	}
-}
-
-resource "echo" "test" {}
-`
-
-	resource.UnitTest(t, resource.TestCase{
-		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
-			tfversion.SkipBelow(tfversion.Version1_10_0),
-		},
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactoriesWithEcho,
-		Steps: []resource.TestStep{
-			{
-				Config: cfg,
-				ConfigStateChecks: []statecheck.StateCheck{
-					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("talos_config"), knownvalue.NotNull()),
-				},
-			},
-			{
-				Config: cfg,
-				ConfigPlanChecks: resource.ConfigPlanChecks{
-					PreApply: []plancheck.PlanCheck{
-						plancheck.ExpectEmptyPlan(),
-					},
-				},
-			},
-		},
-	})
-}
-
-// TestAccTalosClientConfigurationEphemeralResourceDeterminismWithNotBefore tests that two
-// opens with a terraform_data-sourced not_before produce byte-identical talos_config.
-func TestAccTalosClientConfigurationEphemeralResourceDeterminismWithNotBefore(t *testing.T) {
-	t.Parallel()
-
-	cfg := `
-resource "talos_machine_secrets" "this" {}
-
-resource "terraform_data" "client_config_nbf" {
-	input = "2024-01-01T00:00:00Z"
-}
-
-ephemeral "talos_client_configuration" "this" {
-	cluster_name    = "test-cluster"
-	machine_secrets = talos_machine_secrets.this.machine_secrets
-	not_before      = terraform_data.client_config_nbf.output
-	crt_ttl         = "87600h"
-}
-
-provider "echo" {
-	data = {
-		talos_config = ephemeral.talos_client_configuration.this.talos_config
-	}
-}
-
-resource "echo" "test" {}
-`
-
-	resource.UnitTest(t, resource.TestCase{
-		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
-			tfversion.SkipBelow(tfversion.Version1_10_0),
-		},
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactoriesWithEcho,
-		Steps: []resource.TestStep{
-			{
-				Config: cfg,
-				ConfigStateChecks: []statecheck.StateCheck{
-					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("talos_config"), knownvalue.NotNull()),
-				},
-			},
-			{
-				Config: cfg,
-				ConfigPlanChecks: resource.ConfigPlanChecks{
-					PreApply: []plancheck.PlanCheck{
-						plancheck.ExpectEmptyPlan(),
-					},
-				},
 			},
 		},
 	})
