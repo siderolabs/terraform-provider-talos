@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/tls"
 	stdlibx509 "crypto/x509"
@@ -267,6 +268,12 @@ func secretsBundleTomachineSecrets(secretsBundle *secrets.Bundle) (talosMachineS
 
 	model.ClientConfiguration = cc
 
+	if osCert, certErr := secretsBundle.Certs.OS.GetCert(); certErr == nil {
+		model.PostQuantum = types.BoolValue(secrets.IsPQC(osCert))
+	} else {
+		model.PostQuantum = types.BoolValue(false)
+	}
+
 	return model, nil
 }
 
@@ -295,8 +302,11 @@ func generateClientConfigurationWithTTL(secretsBundle *secrets.Bundle, ttl time.
 // (RFC 5869) seeded from the OS CA private key and all cert-relevant inputs.
 // Same inputs always produce byte-identical output — no crypto/rand is used.
 //
-// Supports Ed25519 and ECDSA P-256 OS CA keys (Talos uses Ed25519 since v1.x).
-// Ed25519 signing is deterministic by design (RFC 8032); ECDSA uses RFC 6979.
+// Supports Ed25519, ECDSA P-256 and post-quantum ML-DSA OS CA keys (Talos uses Ed25519 before
+// 1.15, and ECDSA P-384 or ML-DSA since). Ed25519 signing is deterministic by design (RFC 8032),
+// ECDSA uses RFC 6979, and ML-DSA uses its deterministic signing variant (FIPS 204).
+//
+//nolint:cyclop
 func generateClientConfiguration(secretsBundle *secrets.Bundle, clusterName string, notBefore, notAfter time.Time) (clientConfiguration, error) {
 	caCertBlock, _ := pem.Decode(secretsBundle.Certs.OS.Crt)
 	if caCertBlock == nil {
@@ -389,6 +399,29 @@ func generateClientConfiguration(secretsBundle *secrets.Bundle, clusterName stri
 
 		clientKeyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: adminKeyDER})
 
+	case *mldsa.PrivateKey:
+		adminSeed := make([]byte, mldsaSeedSize)
+		if _, err = deterministicReader.Read(adminSeed); err != nil {
+			return clientConfiguration{}, fmt.Errorf("error deriving admin key seed: %w", err)
+		}
+
+		adminKey, mldsaErr := mldsa.NewPrivateKey(caKey.PublicKey().Parameters(), adminSeed)
+		if mldsaErr != nil {
+			return clientConfiguration{}, fmt.Errorf("error deriving admin key: %w", mldsaErr)
+		}
+
+		certDER, err = stdlibx509.CreateCertificate(nil, template, caCert, adminKey.PublicKey(), &deterministicMLDSASigner{key: caKey})
+		if err != nil {
+			return clientConfiguration{}, fmt.Errorf("error signing admin certificate: %w", err)
+		}
+
+		adminKeyDER, marshalErr := stdlibx509.MarshalPKCS8PrivateKey(adminKey)
+		if marshalErr != nil {
+			return clientConfiguration{}, fmt.Errorf("error marshaling admin private key: %w", marshalErr)
+		}
+
+		clientKeyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: adminKeyDER})
+
 	default:
 		return clientConfiguration{}, fmt.Errorf("unsupported OS CA private key type: %T", caKeyParsed)
 	}
@@ -402,7 +435,7 @@ func generateClientConfiguration(secretsBundle *secrets.Bundle, clusterName stri
 	}, nil
 }
 
-// parseCAPrivateKey parses a PEM block into either an ed25519.PrivateKey or *ecdsa.PrivateKey.
+// parseCAPrivateKey parses a PEM block into an ed25519.PrivateKey, *ecdsa.PrivateKey or *mldsa.PrivateKey.
 func parseCAPrivateKey(block *pem.Block) (any, error) {
 	switch block.Type {
 	case "EC PRIVATE KEY":
@@ -423,6 +456,8 @@ func parseCAPrivateKey(block *pem.Block) (any, error) {
 		case ed25519.PrivateKey:
 			return k, nil
 		case *ecdsa.PrivateKey:
+			return k, nil
+		case *mldsa.PrivateKey:
 			return k, nil
 		default:
 			return nil, fmt.Errorf("unsupported OS CA private key type in PKCS#8: %T", parsed)

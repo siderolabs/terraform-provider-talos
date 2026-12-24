@@ -5,12 +5,20 @@
 package talos_test
 
 import (
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
 	"github.com/siderolabs/talos/pkg/machinery/gendata"
 	"golang.org/x/mod/semver"
 
@@ -31,6 +39,8 @@ func TestAccTalosMachineSecretsResource(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("talos_machine_secrets.this", "id", "machine_secrets"),
 					resource.TestCheckResourceAttr("talos_machine_secrets.this", "talos_version", semver.MajorMinor(gendata.VersionTag)),
+					// unset uses the Talos default (a classic CA), and holds the generated CA type
+					resource.TestCheckResourceAttr("talos_machine_secrets.this", "post_quantum", "false"),
 					resource.TestCheckResourceAttrSet("talos_machine_secrets.this", "machine_secrets.cluster.id"),
 					resource.TestCheckResourceAttrSet("talos_machine_secrets.this", "machine_secrets.cluster.secret"),
 					resource.TestCheckResourceAttrSet("talos_machine_secrets.this", "machine_secrets.secrets.bootstrap_token"),
@@ -432,6 +442,450 @@ func TestAccTalosMachineSecretsResourceUpgrade3(t *testing.T) { //nolint:dupl
 			},
 		},
 	})
+}
+
+func TestAccTalosMachineSecretsResourcePostQuantum(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	var firstSecret string
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccTalosMachineSecretsResourcePostQuantumConfig("true"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "post_quantum", "true"),
+					resource.TestCheckResourceAttrSet(address, "machine_secrets.certs.os.cert"),
+					resource.TestCheckResourceAttrSet(address, "client_configuration.client_certificate"),
+					func(s *terraform.State) error {
+						firstSecret = s.RootModule().Resources[address].Primary.Attributes["machine_secrets.cluster.secret"]
+
+						return nil
+					},
+					testAccCheckOSCAIsPostQuantum(true),
+				),
+			},
+			// no changes on re-plan
+			{
+				Config:   testAccTalosMachineSecretsResourcePostQuantumConfig("true"),
+				PlanOnly: true,
+			},
+			// unsetting it keeps the current value
+			{
+				Config:   testAccTalosMachineSecretsResourceConfig(""),
+				PlanOnly: true,
+			},
+			// disabling replaces the secrets
+			{
+				Config: testAccTalosMachineSecretsResourcePostQuantumConfig("false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "post_quantum", "false"),
+					testAccCheckOSCAIsPostQuantum(false),
+					func(s *terraform.State) error {
+						if s.RootModule().Resources[address].Primary.Attributes["machine_secrets.cluster.secret"] == firstSecret {
+							return errors.New("secrets were not regenerated")
+						}
+
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+func TestAccTalosMachineSecretsResourcePostQuantumImport(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// import a bundle with a post-quantum Talos CA from a secrets.yaml file
+			{
+				Config:             testAccTalosMachineSecretsResourceConfig(""),
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateId:      "testdata/secrets-pqc.yaml",
+			},
+			// no changes when post_quantum is unset
+			{
+				Config:   testAccTalosMachineSecretsResourceConfig(""),
+				PlanOnly: true,
+			},
+			// no changes when post_quantum is set to match the imported CA
+			{
+				Config:   testAccTalosMachineSecretsResourcePostQuantumConfig("true"),
+				PlanOnly: true,
+			},
+			{
+				Config: testAccTalosMachineSecretsResourceConfig(""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "post_quantum", "true"),
+					resource.TestCheckResourceAttr(address, "talos_version", "v1.3"),
+					resource.TestCheckResourceAttrSet(address, "client_configuration.client_certificate"),
+					testAccCheckOSCAIsPostQuantum(true),
+				),
+			},
+			// setting it to false would replace the imported secrets
+			{
+				Config: testAccTalosMachineSecretsResourcePostQuantumConfig("false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+func TestAccTalosMachineSecretsResourcePostQuantumOldVersion(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+resource "talos_machine_secrets" "this" {
+	talos_version = "v1.14"
+	post_quantum  = true
+}
+`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("requires Talos v1.15"),
+			},
+			// false needs no particular Talos version
+			{
+				Config: `
+resource "talos_machine_secrets" "this" {
+	talos_version = "v1.14"
+	post_quantum  = false
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("talos_machine_secrets.this", "post_quantum", "false"),
+					testAccCheckOSCAIsPostQuantum(false),
+				),
+			},
+		},
+	})
+}
+
+// TestAccTalosMachineSecretsResourcePostQuantumUnknown checks that a post_quantum value which is
+// only known after apply (here from another resource) never replaces existing secrets.
+func TestAccTalosMachineSecretsResourcePostQuantumUnknown(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	// changing any input field makes the whole output unknown during plan
+	config := func(talosVersion, postQuantum, other string) string {
+		if talosVersion != "" {
+			talosVersion = fmt.Sprintf("talos_version = %q", talosVersion)
+		}
+
+		return fmt.Sprintf(`
+resource "terraform_data" "input" {
+	input = {
+		post_quantum = %s
+		other        = %q
+	}
+}
+
+resource "talos_machine_secrets" "this" {
+	%s
+	post_quantum = terraform_data.input.output.post_quantum
+}
+`, postQuantum, other, talosVersion)
+	}
+
+	unknownUpdate := resource.ConfigPlanChecks{
+		PreApply: []plancheck.PlanCheck{
+			plancheck.ExpectUnknownValue(address, tfjsonpath.New("post_quantum")),
+			plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
+		},
+	}
+
+	for _, tc := range []struct {
+		// steps run after the secrets are created
+		steps func(check resource.TestCheckFunc) []resource.TestStep
+		name  string
+		// initialVersion is the talos_version the secrets are created with (post_quantum is false)
+		initialVersion string
+	}{
+		{
+			name:           "same value",
+			initialVersion: "v1.14",
+			steps: func(check resource.TestCheckFunc) []resource.TestStep {
+				return []resource.TestStep{
+					{Config: config("v1.14", "false", "b"), ConfigPlanChecks: unknownUpdate, Check: check},
+					{Config: config("v1.14", "false", "b"), PlanOnly: true},
+				}
+			},
+		},
+		{
+			// an unset talos_version keeps the version in the state, not the provider default
+			name:           "same value, unset version",
+			initialVersion: "v1.14",
+			steps: func(check resource.TestCheckFunc) []resource.TestStep {
+				return []resource.TestStep{
+					{
+						Config:           config("", "false", "b"),
+						ConfigPlanChecks: unknownUpdate,
+						Check: resource.ComposeAggregateTestCheckFunc(
+							check,
+							resource.TestCheckResourceAttr(address, "talos_version", "v1.14"),
+						),
+					},
+					{Config: config("", "false", "b"), PlanOnly: true},
+				}
+			},
+		},
+		{
+			name:           "different value",
+			initialVersion: "v1.15",
+			steps: func(check resource.TestCheckFunc) []resource.TestStep {
+				return []resource.TestStep{
+					{Config: config("v1.15", "true", "a"), ExpectError: regexp.MustCompile("inconsistent final plan")},
+					{Config: config("v1.15", "false", "a"), Check: check},
+				}
+			},
+		},
+		{
+			name:           "different value, unsupported version",
+			initialVersion: "v1.14",
+			steps: func(check resource.TestCheckFunc) []resource.TestStep {
+				return []resource.TestStep{
+					{Config: config("v1.14", "true", "a"), ExpectError: regexp.MustCompile("requires Talos v1.15")},
+					{Config: config("v1.14", "false", "a"), Check: check},
+				}
+			},
+		},
+		{
+			// a talos_version saved by the failed update would make the last step a downgrade
+			name:           "different value, raised version",
+			initialVersion: "v1.14",
+			steps: func(check resource.TestCheckFunc) []resource.TestStep {
+				return []resource.TestStep{
+					{Config: config("v1.15", "true", "a"), ExpectError: regexp.MustCompile("inconsistent final plan")},
+					{Config: config("v1.14", "false", "a"), Check: check},
+				}
+			},
+		},
+		{
+			// a lower talos_version replaces the secrets, so the plan has to fail
+			name:           "lowered version",
+			initialVersion: "v1.15",
+			steps: func(check resource.TestCheckFunc) []resource.TestStep {
+				return []resource.TestStep{
+					{Config: config("v1.14", "true", "a"), ExpectError: regexp.MustCompile("post_quantum must be known")},
+					{Config: config("v1.15", "false", "a"), Check: check},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := testAccCheckMachineSecretsKept()
+
+			resource.Test(t, resource.TestCase{
+				IsUnitTest: true,
+				TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+					tfversion.SkipBelow(tfversion.Version1_4_0),
+				},
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: append(
+					[]resource.TestStep{{Config: config(tc.initialVersion, "false", "a"), Check: check}},
+					tc.steps(check)...,
+				),
+			})
+		})
+	}
+}
+
+// TestAccTalosMachineSecretsResourcePostQuantumUnknownVersion checks that changing post_quantum with
+// a talos_version which is only known after apply does not destroy the existing secrets.
+func TestAccTalosMachineSecretsResourcePostQuantumUnknownVersion(t *testing.T) {
+	config := func(talosVersion, postQuantum string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "version" {
+	input = %q
+}
+
+resource "talos_machine_secrets" "this" {
+	talos_version = terraform_data.version.output
+	post_quantum  = %s
+}
+`, talosVersion, postQuantum)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		initialVersion string
+		initial        string
+		changedVersion string
+		changed        string
+	}{
+		{name: "enable", initialVersion: "v1.13", initial: "false", changedVersion: "v1.14", changed: "true"},
+		{name: "disable", initialVersion: "v1.15", initial: "true", changedVersion: "invalid", changed: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := testAccCheckMachineSecretsKept()
+
+			resource.Test(t, resource.TestCase{
+				IsUnitTest: true,
+				TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+					tfversion.SkipBelow(tfversion.Version1_4_0),
+				},
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: config(tc.initialVersion, tc.initial), Check: check},
+					{Config: config(tc.changedVersion, tc.changed), ExpectError: regexp.MustCompile("talos_version must be known")},
+					{Config: config(tc.initialVersion, tc.initial), Check: check},
+				},
+			})
+		})
+	}
+}
+
+// TestAccTalosMachineSecretsResourcePostQuantumImportUnknown checks that an unknown post_quantum
+// which resolves to the type of the imported CA keeps the imported secrets.
+func TestAccTalosMachineSecretsResourcePostQuantumImportUnknown(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	config := `
+resource "terraform_data" "input" {
+	input = true
+}
+
+resource "talos_machine_secrets" "this" {
+	post_quantum = terraform_data.input.output
+}
+`
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_4_0),
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:             config,
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateId:      "testdata/secrets-pqc.yaml",
+			},
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "talos_version", "v1.3"),
+					// the cluster secret in testdata/secrets-pqc.yaml
+					resource.TestCheckResourceAttr(address, "machine_secrets.cluster.secret", "cnU8+2+vd0Msa/9kgL8tt/ccxd6jwSqZmA2SWN4OV3g="),
+					testAccCheckOSCAIsPostQuantum(true),
+				),
+			},
+		},
+	})
+}
+
+// TestAccTalosMachineSecretsResourcePostQuantumImportOldVersion checks that a configured talos_version
+// older than v1.15 does not replace an imported post-quantum bundle.
+func TestAccTalosMachineSecretsResourcePostQuantumImportOldVersion(t *testing.T) {
+	const address = "talos_machine_secrets.this"
+
+	config := testAccTalosMachineSecretsResourceConfig("v1.12")
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:             config,
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateId:      "testdata/secrets-pqc.yaml",
+			},
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "talos_version", "v1.12"),
+					resource.TestCheckResourceAttr(address, "post_quantum", "true"),
+					testAccCheckOSCAIsPostQuantum(true),
+				),
+			},
+		},
+	})
+}
+
+// testAccCheckMachineSecretsKept returns a check which records the cluster secret on the first call,
+// and fails when a later call finds another secret.
+func testAccCheckMachineSecretsKept() resource.TestCheckFunc {
+	var first string
+
+	return func(s *terraform.State) error {
+		current := s.RootModule().Resources["talos_machine_secrets.this"].Primary.Attributes["machine_secrets.cluster.secret"]
+
+		if first == "" {
+			first = current
+		}
+
+		if current != first {
+			return errors.New("the existing secrets were replaced")
+		}
+
+		return nil
+	}
+}
+
+func testAccCheckOSCAIsPostQuantum(expected bool) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		encoded := s.RootModule().Resources["talos_machine_secrets.this"].Primary.Attributes["machine_secrets.certs.os.cert"]
+
+		certPEM, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return err
+		}
+
+		block, _ := pem.Decode(certPEM)
+		if block == nil {
+			return errors.New("no PEM block in OS CA certificate")
+		}
+
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+
+		if got := cert.PublicKeyAlgorithm == x509.MLDSA; got != expected {
+			return fmt.Errorf("OS CA post-quantum = %t, expected %t (algorithm %s)", got, expected, cert.PublicKeyAlgorithm)
+		}
+
+		return nil
+	}
+}
+
+func testAccTalosMachineSecretsResourcePostQuantumConfig(postQuantum string) string {
+	return fmt.Sprintf(`
+resource "talos_machine_secrets" "this" {
+	post_quantum = %s
+}
+`, postQuantum)
 }
 
 func testAccTalosMachineSecretsResourceConfig(talosConfigVersion string) string {

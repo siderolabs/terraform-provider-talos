@@ -27,6 +27,7 @@ func TestAccTalosClusterHealthDataSource(t *testing.T) {
 				Config: testAccTalosClusterHealthDataSourceConfig("talos", rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("data.talos_cluster_health.this", "id", "cluster_health"),
+					resource.TestCheckResourceAttr("talos_machine_secrets.this", "post_quantum", "true"),
 				),
 			},
 			// make sure there are no changes
@@ -46,6 +47,11 @@ func testAccTalosClusterHealthDataSourceConfig(providerName, rName string) strin
 		WithBootstrap:          true,
 		WithRetrieveKubeConfig: true,
 		WithClusterHealth:      true,
+
+		// boot this cluster with a post-quantum Talos API CA (the ISO and the default
+		// talos_version are the Talos version the provider is built with, v1.15+),
+		// covering it end to end without an extra test cluster
+		PostQuantum: true,
 	}
 
 	return config.render()

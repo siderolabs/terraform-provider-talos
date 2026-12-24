@@ -5,6 +5,7 @@
 package talos_test
 
 import (
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -113,6 +114,93 @@ resource "echo" "test" {}
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("cluster_id"), knownvalue.NotNull()),
 				},
+			},
+		},
+	})
+}
+
+func TestAccTalosMachineSecretsEphemeralResourcePostQuantum(t *testing.T) {
+	t.Parallel()
+
+	resource.UnitTest(t, resource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_10_0),
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactoriesWithEcho,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+ephemeral "talos_machine_secrets" "this" {
+	post_quantum = true
+}
+
+provider "echo" {
+	data = ephemeral.talos_machine_secrets.this
+}
+
+resource "echo" "test" {}
+`,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("post_quantum"), knownvalue.Bool(true)),
+					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("client_configuration").AtMapKey("client_certificate"), knownvalue.NotNull()),
+				},
+			},
+		},
+	})
+}
+
+// TestAccTalosMachineSecretsEphemeralResourcePostQuantumDefault checks that an unset post_quantum
+// uses the Talos default (a classic CA), and reports the type of the generated CA.
+func TestAccTalosMachineSecretsEphemeralResourcePostQuantumDefault(t *testing.T) {
+	t.Parallel()
+
+	resource.UnitTest(t, resource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_10_0),
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactoriesWithEcho,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+ephemeral "talos_machine_secrets" "this" {}
+
+provider "echo" {
+	data = ephemeral.talos_machine_secrets.this
+}
+
+resource "echo" "test" {}
+`,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("echo.test", tfjsonpath.New("data").AtMapKey("post_quantum"), knownvalue.Bool(false)),
+				},
+			},
+		},
+	})
+}
+
+func TestAccTalosMachineSecretsEphemeralResourcePostQuantumOldVersion(t *testing.T) {
+	t.Parallel()
+
+	resource.UnitTest(t, resource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_10_0),
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactoriesWithEcho,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+ephemeral "talos_machine_secrets" "this" {
+	talos_version = "v1.14"
+	post_quantum  = true
+}
+
+provider "echo" {
+	data = ephemeral.talos_machine_secrets.this
+}
+
+resource "echo" "test" {}
+`,
+				ExpectError: regexp.MustCompile("requires Talos v1.15"),
 			},
 		},
 	})
